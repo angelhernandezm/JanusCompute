@@ -1,0 +1,46 @@
+<Project>
+
+  <!-- Shared metadata for every project in the repository.
+       Package-specific metadata (PackageId, Version, Description) lives in
+       src/Janus.Compute/Janus.Compute.csproj. -->
+  <PropertyGroup>
+    <Company>Angel Hernandez</Company>
+    <Authors>Angel Hernandez</Authors>
+    <Copyright>Copyright (c) Angel Hernandez</Copyright>
+    <Product>JanusCompute</Product>
+    <NeutralLanguage>en-US</NeutralLanguage>
+  </PropertyGroup>
+
+  <!-- Repository / license information used by generated packages. -->
+  <PropertyGroup>
+    <PackageProjectUrl>https://github.com/angelhernandezm/JanusCompute</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/angelhernandezm/JanusCompute</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+  </PropertyGroup>
+
+  <!-- Language settings shared by every project. -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <!-- Nothing is packable unless a project opts in explicitly. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- Deterministic, source-linked builds (SourceLink ships with the .NET SDK). -->
+  <PropertyGroup>
+    <Deterministic>true</Deterministic>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+</Project>

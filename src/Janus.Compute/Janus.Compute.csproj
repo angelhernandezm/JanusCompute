@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Janus.Compute</RootNamespace>
+    <AssemblyName>Janus.Compute</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!-- NuGet package metadata. The source generator ships inside this package as an analyzer. -->
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Janus.Compute</PackageId>
+    <Version>0.1.0-preview.1</Version>
+    <Title>Janus Compute — attribute-driven GPU computing for .NET</Title>
+    <Description>Run C# methods on NVIDIA GPUs by decorating them with attributes. Kernels are written as CUDA C++ strings, compiled at runtime with NVRTC and cached, while a C# reference implementation serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.</Description>
+    <PackageTags>gpu;gpgpu;nvidia;nvrtc;ptx;source-generator;metaprogramming;hpc;parallel;dotnet</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!-- Build the generator first and ship it in analyzers/dotnet/cs. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Janus.Compute.Generators\Janus.Compute.Generators.csproj"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all" />
+    <None Include="..\Janus.Compute.Generators\bin\$(Configuration)\netstandard2.0\Janus.Compute.Generators.dll"
+          Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Janus.Compute.Testing" />
+  </ItemGroup>
+
+</Project>

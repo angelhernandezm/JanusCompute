@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="Janus.Compute/Janus.Compute.csproj" />
+    <Project Path="Janus.Compute.Generators/Janus.Compute.Generators.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="Janus.Compute.Samples/Janus.Compute.Samples.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="Janus.Compute.Testing/Janus.Compute.Testing.csproj" />
+  </Folder>
+</Solution>
