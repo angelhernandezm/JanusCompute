@@ -118,8 +118,28 @@ The samples include `FormulaKernel`, which turns a formula typed by a user (`sin
 | `JanusRuntime.ModeOverride` | `JANUS_MODE` | none |
 | `JanusRuntime.CacheDirectory` | `JANUS_CACHE_DIR` (`none` disables) | `LocalApplicationData/JanusCompute/ptx` (CUBIN and PTX) |
 | `JanusRuntime.Log` | — | none |
+| `JanusRuntime.DebugInfo` | `JANUS_KERNEL_DEBUG` (`none`, `lineinfo`, `full`) | `none` |
+| `JanusRuntime.KernelSourceDirectory` | `JANUS_KERNEL_SOURCE_DIR` | `%TEMP%/JanusCompute/sources` |
 | NVRTC library path | `JANUS_NVRTC_PATH` (used as-is, even if newer than the driver) | probes `nvrtc64_{13,12,11}0_0.dll`, `libnvrtc.so.{13,12,11}`, `CUDA_PATH`, skipping majors newer than the driver |
 | CUDA driver path | `JANUS_CUDA_DRIVER_PATH` | `nvcuda.dll`, `libcuda.so.1` |
+
+## Debugging and profiling with NVIDIA Nsight
+
+Kernel source normally exists only as a string in memory, so by default Nsight sees the kernels but has no source to show. Turn on debug information before the first kernel call:
+
+| `JANUS_KERNEL_DEBUG` / `JanusRuntime.DebugInfo` | NVRTC options | Use with |
+|---|---|---|
+| `none` (default) | — | Production |
+| `lineinfo` | `-lineinfo` | **Nsight Compute** source view and **Nsight Systems**; kernels stay optimized |
+| `full` | `-G -lineinfo` | **Nsight CUDA debugger**: breakpoints, stepping, variables; kernels run much slower |
+
+With debug information enabled, Janus writes each kernel's source to `JANUS_KERNEL_SOURCE_DIR` (default `%TEMP%/JanusCompute/sources`) and records that path in the debug information, so the tools can open it. Debug builds are cached separately from optimized ones.
+
+Tips:
+- Set `JANUS_MODE=Gpu` so `Auto` cannot choose the CPU for small inputs (Black-Scholes in the samples stays on the CPU below 10,000 options).
+- Profile or debug the built executable (`Janus.Compute.Samples.exe`) directly rather than `dotnet run`, which starts a separate build process first.
+- To set breakpoints, open the `.cu` file from the kernel source directory (`--verbose` prints its path). Point `JANUS_KERNEL_SOURCE_DIR` at a fixed folder so the path stays the same between runs.
+- The samples accept `--kernel-debug lineinfo|full` as a shortcut.
 
 ## Requirements
 

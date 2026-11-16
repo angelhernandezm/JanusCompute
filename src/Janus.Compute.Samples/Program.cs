@@ -59,6 +59,7 @@ internal static class Program {
           --mode <mode>        Auto (default), Gpu, Cpu or Verify
           --size <n>           Problem size (default 1000000)
           --verbose            Print Janus diagnostics (compilations, cache hits, verification)
+          --kernel-debug <l>   Debug info for Nsight: none (default), lineinfo (profiling) or full (debugging)
         """;
 
     /// <summary>
@@ -77,6 +78,9 @@ internal static class Program {
                     break;
                 case "--size" when i + 1 < args.Length:
                     size = int.Parse(args[++i]);
+                    break;
+                case "--kernel-debug" when i + 1 < args.Length:
+                    JanusRuntime.DebugInfo = Enum.Parse<KernelDebugInfo>(args[++i], ignoreCase: true);
                     break;
                 case "--verbose":
                     JanusRuntime.Log = message => Console.WriteLine("  " + message);
@@ -134,6 +138,7 @@ internal static class Program {
         Console.WriteLine(JanusRuntime.Device is { } device ? $"Device        : {device}" : $"Reason        : {JanusRuntime.GpuUnavailableReason}");
         Console.WriteLine($"NVRTC         : {(KernelCompiler.IsAvailable ? $"{KernelCompiler.NvrtcVersion} (CUBIN {(KernelCompiler.SupportsCubin ? "supported" : "not supported")})" : KernelCompiler.UnavailableReason)}");
         Console.WriteLine($"Kernel cache  : {JanusRuntime.CacheDirectory ?? "(disabled)"}");
+        Console.WriteLine($"Kernel debug  : {JanusRuntime.DebugInfo}{(JanusRuntime.DebugInfo == KernelDebugInfo.None ? string.Empty : $" (sources in {JanusRuntime.KernelSourceDirectory})")}");
         Console.WriteLine($"Mode override : {JanusRuntime.ModeOverride?.ToString() ?? Environment.GetEnvironmentVariable(JanusRuntime.ModeVariable) ?? "(none)"}");
     }
 
