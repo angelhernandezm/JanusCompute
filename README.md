@@ -41,7 +41,8 @@ The source generator writes the body of `Saxpy`: it validates the declaration at
                                    • generates argument marshalling and mode dispatch
                                           │
                                           ▼  (runtime, first call)
- CUDA C++ string ──► NVRTC ──► PTX ──► in-memory + on-disk cache (SHA-256 key)
+ CUDA C++ string ──► NVRTC ──► CUBIN for the exact GPU (sm_XY), or PTX as a fallback
+                                   ──► in-memory + on-disk cache (SHA-256 key)
                                           │
                                           ▼
                        CUDA Driver API: load module, copy in, launch, copy out
@@ -87,6 +88,7 @@ var kernel = JanusRuntime.Compile("Scale", "scale", source);   // NVRTC + cache 
 kernel.Launch(n, new KernelArguments().AddInput(a).AddOutput(c).AddScalar(k).AddScalar(n));
 
 string ptx = KernelCompiler.CompileToPtxText(descriptor, "compute_86");   // NVRTC only, no GPU needed
+byte[] cubin = KernelCompiler.CompileToCubin(descriptor, "sm_86");        // machine code for one GPU
 ```
 
 The samples include `FormulaKernel`, which turns a formula typed by a user (`sin(x) * exp(-x / 10) + 0.5 * x ^ 2`) into both a CUDA kernel and a CPU evaluator. The formula is parsed against a whitelisted grammar and the CUDA code is generated from the parse tree, so user input can never inject arbitrary device code. **Never compile untrusted strings directly.**
@@ -114,15 +116,18 @@ The samples include `FormulaKernel`, which turns a formula typed by a user (`sin
 | Setting | Environment variable | Default |
 |---|---|---|
 | `JanusRuntime.ModeOverride` | `JANUS_MODE` | none |
-| `JanusRuntime.CacheDirectory` | `JANUS_CACHE_DIR` (`none` disables) | `LocalApplicationData/JanusCompute/ptx` |
+| `JanusRuntime.CacheDirectory` | `JANUS_CACHE_DIR` (`none` disables) | `LocalApplicationData/JanusCompute/ptx` (CUBIN and PTX) |
 | `JanusRuntime.Log` | — | none |
-| NVRTC library path | `JANUS_NVRTC_PATH` | probes `nvrtc64_{13,12,11}0_0.dll`, `libnvrtc.so[.13/.12/.11]`, `CUDA_PATH` |
+| NVRTC library path | `JANUS_NVRTC_PATH` (used as-is, even if newer than the driver) | probes `nvrtc64_{13,12,11}0_0.dll`, `libnvrtc.so.{13,12,11}`, `CUDA_PATH`, skipping majors newer than the driver |
 | CUDA driver path | `JANUS_CUDA_DRIVER_PATH` | `nvcuda.dll`, `libcuda.so.1` |
 
 ## Requirements
 
 - .NET 10
-- For GPU execution: an NVIDIA GPU and driver, plus NVRTC (CUDA Toolkit or the NVRTC redistributable). The NVIDIA driver must be at least as new as NVRTC, otherwise loading the PTX fails with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` (Janus reports this with a hint).
+- For GPU execution: an NVIDIA GPU and driver, plus NVRTC (CUDA Toolkit or the NVRTC redistributable).
+  - Janus reads the CUDA version the driver supports and loads the newest NVRTC with the same or an older **major** version (for example NVRTC 12.x on a CUDA 12.x driver, even if CUDA 13 is also installed).
+  - Kernels are compiled to **CUBIN** (machine code) for the exact GPU, which runs on any driver of the same major version — so NVRTC 12.8 works with a CUDA 12.4 driver.
+  - PTX is used only when NVRTC cannot target the GPU directly (a GPU newer than the NVRTC). PTX needs a driver at least as new as NVRTC; otherwise loading fails with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, reported with both versions and a fix.
 - Nothing extra for CPU-only execution.
 
 ## Building and testing

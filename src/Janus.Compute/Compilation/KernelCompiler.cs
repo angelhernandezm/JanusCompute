@@ -36,12 +36,20 @@ using Janus.Compute.Interop;
 namespace Janus.Compute;
 
 /// <summary>
-/// Compiles CUDA C++ kernel source to PTX with NVRTC. Results are cached in memory and, when
-/// <see cref="JanusRuntime.CacheDirectory" /> is set, on disk, keyed by a SHA-256 hash of the source,
-/// entry point, options, target architecture and NVRTC version.
+/// Compiles CUDA C++ kernel source with NVRTC, either to PTX (portable intermediate code that the driver
+/// finishes compiling) or to CUBIN (machine code for one GPU architecture). Results are cached in memory and,
+/// when <see cref="JanusRuntime.CacheDirectory" /> is set, on disk, keyed by a SHA-256 hash of the source,
+/// entry point, options, output format and NVRTC version.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Compiling does not need a GPU or a CUDA driver, only NVRTC, so it can be used in build tools and tests.
+/// </para>
+/// <para>
+/// When a driver is installed, the NVRTC that is loaded is the newest one whose major version is not newer
+/// than the CUDA version the driver supports. Within a major version, CUBIN produced by a newer NVRTC runs
+/// on an older driver, but PTX does not, which is why <see cref="JanusRuntime" /> prefers CUBIN.
+/// </para>
 /// </remarks>
 public static class KernelCompiler {
     /// <summary>
@@ -50,15 +58,15 @@ public static class KernelCompiler {
     private static readonly string[] DefaultOptions = ["--std=c++17"];
 
     /// <summary>
-    /// In-memory PTX cache, keyed by the cache key.
+    /// In-memory module image cache, keyed by the cache key.
     /// </summary>
     private static readonly ConcurrentDictionary<string, byte[]> MemoryCache = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Lazily loaded NVRTC binding.
+    /// Lazily loaded NVRTC binding, chosen to match the installed driver.
     /// </summary>
     private static readonly Lazy<(Nvrtc? Nvrtc, string? Failure)> NvrtcLibrary = new(() => {
-        var ok = Nvrtc.TryCreate(out var nvrtc, out var failure);
+        var ok = Nvrtc.TryCreate(CudaDriver.TryGetDriverVersion(), out var nvrtc, out var failure);
         return ok ? (nvrtc, null) : (null, failure);
     });
 
@@ -67,6 +75,12 @@ public static class KernelCompiler {
     /// </summary>
     /// <value><c>true</c> if NVRTC is available; otherwise, <c>false</c>.</value>
     public static bool IsAvailable => NvrtcLibrary.Value.Nvrtc is not null;
+
+    /// <summary>
+    /// Gets a value indicating whether the loaded NVRTC can produce CUBIN (NVRTC 11.1 or later).
+    /// </summary>
+    /// <value><c>true</c> if CUBIN output is supported; otherwise, <c>false</c>.</value>
+    public static bool SupportsCubin => NvrtcLibrary.Value.Nvrtc?.SupportsCubin == true;
 
     /// <summary>
     /// Gets the version of the loaded NVRTC library.
@@ -89,44 +103,7 @@ public static class KernelCompiler {
     /// <exception cref="JanusGpuUnavailableException">NVRTC is not available.</exception>
     /// <exception cref="JanusCompilationException">The source failed to compile.</exception>
     public static byte[] CompileToPtx(KernelDescriptor kernel, string? architecture = null) {
-        return Compile(kernel, architecture, out _);
-    }
-
-    /// <summary>
-    /// Compiles a kernel to PTX and returns the cache key that identifies the result.
-    /// </summary>
-    /// <param name="kernel">The kernel to compile.</param>
-    /// <param name="architecture">The virtual architecture, or <c>null</c> for the NVRTC default.</param>
-    /// <param name="key">The cache key of the compilation.</param>
-    /// <returns>The null-terminated PTX image.</returns>
-    /// <exception cref="JanusGpuUnavailableException">NVRTC is not available.</exception>
-    /// <exception cref="JanusCompilationException">The source failed to compile.</exception>
-    internal static byte[] Compile(KernelDescriptor kernel, string? architecture, out string key) {
-        ArgumentNullException.ThrowIfNull(kernel);
-
-        var nvrtc = NvrtcLibrary.Value.Nvrtc ?? throw new JanusGpuUnavailableException(UnavailableReason ?? "NVRTC is not available.");
-        var options = BuildOptions(kernel, architecture);
-        key = ComputeCacheKey(kernel, options, nvrtc.Version);
-
-        if (MemoryCache.TryGetValue(key, out var cached))
-            return cached;
-
-        if (TryReadDiskCache(key, out cached)) {
-            MemoryCache[key] = cached;
-            JanusRuntime.WriteLog($"[Janus] PTX for {kernel.Name} loaded from disk cache.");
-            return cached;
-        }
-
-        if (!nvrtc.Compile(kernel.Source, kernel.Name + ".cu", options, out var ptx, out var log))
-            throw new JanusCompilationException(kernel.Name, log);
-
-        if (log.Length > 0)
-            JanusRuntime.WriteLog($"[Janus] NVRTC log for {kernel.Name}:{Environment.NewLine}{log}");
-
-        MemoryCache[key] = ptx;
-        TryWriteDiskCache(key, ptx);
-        JanusRuntime.WriteLog($"[Janus] Compiled {kernel.Name} ({string.Join(' ', options)}).");
-        return ptx;
+        return Compile(kernel, architecture, ModuleFormat.Ptx, out _);
     }
 
     /// <summary>
@@ -140,15 +117,67 @@ public static class KernelCompiler {
     }
 
     /// <summary>
-    /// Clears the in-memory PTX cache. The disk cache is not affected.
+    /// Compiles a kernel to CUBIN (device machine code) for a real architecture.
+    /// </summary>
+    /// <param name="kernel">The kernel to compile.</param>
+    /// <param name="architecture">The real architecture, for example <c>sm_86</c>.</param>
+    /// <returns>The CUBIN image (an ELF file).</returns>
+    /// <exception cref="JanusGpuUnavailableException">NVRTC is not available.</exception>
+    /// <exception cref="JanusCompilationException">The source failed to compile.</exception>
+    /// <exception cref="System.NotSupportedException">The loaded NVRTC is older than 11.1.</exception>
+    public static byte[] CompileToCubin(KernelDescriptor kernel, string architecture) {
+        ArgumentException.ThrowIfNullOrWhiteSpace(architecture);
+        return Compile(kernel, architecture, ModuleFormat.Cubin, out _);
+    }
+
+    /// <summary>
+    /// Clears the in-memory cache. The disk cache is not affected.
     /// </summary>
     public static void ClearMemoryCache() => MemoryCache.Clear();
+
+    /// <summary>
+    /// Compiles a kernel and returns the cache key that identifies the result.
+    /// </summary>
+    /// <param name="kernel">The kernel to compile.</param>
+    /// <param name="architecture">The target architecture, or <c>null</c> for the NVRTC default (PTX only).</param>
+    /// <param name="format">The output format.</param>
+    /// <param name="key">The cache key of the compilation.</param>
+    /// <returns>The module image.</returns>
+    /// <exception cref="JanusGpuUnavailableException">NVRTC is not available.</exception>
+    /// <exception cref="JanusCompilationException">The source failed to compile.</exception>
+    internal static byte[] Compile(KernelDescriptor kernel, string? architecture, ModuleFormat format, out string key) {
+        ArgumentNullException.ThrowIfNull(kernel);
+
+        var nvrtc = NvrtcLibrary.Value.Nvrtc ?? throw new JanusGpuUnavailableException(UnavailableReason ?? "NVRTC is not available.");
+        var options = BuildOptions(kernel, architecture);
+        key = ComputeCacheKey(kernel, options, nvrtc.Version, format);
+
+        if (MemoryCache.TryGetValue(key, out var cached))
+            return cached;
+
+        if (TryReadDiskCache(key, format, out cached)) {
+            MemoryCache[key] = cached;
+            JanusRuntime.WriteLog($"[Janus] {format} for {kernel.Name} loaded from disk cache.");
+            return cached;
+        }
+
+        if (!nvrtc.Compile(kernel.Source, kernel.Name + ".cu", options, format == ModuleFormat.Cubin, out var image, out var log))
+            throw new JanusCompilationException(kernel.Name, log);
+
+        if (log.Length > 0)
+            JanusRuntime.WriteLog($"[Janus] NVRTC log for {kernel.Name}:{Environment.NewLine}{log}");
+
+        MemoryCache[key] = image;
+        TryWriteDiskCache(key, format, image);
+        JanusRuntime.WriteLog($"[Janus] Compiled {kernel.Name} to {format} with NVRTC {nvrtc.Version} ({string.Join(' ', options)}).");
+        return image;
+    }
 
     /// <summary>
     /// Builds the full NVRTC option list for a kernel.
     /// </summary>
     /// <param name="kernel">The kernel.</param>
-    /// <param name="architecture">The virtual architecture, or <c>null</c>.</param>
+    /// <param name="architecture">The target architecture, or <c>null</c>.</param>
     /// <returns>The compiler options.</returns>
     internal static IReadOnlyList<string> BuildOptions(KernelDescriptor kernel, string? architecture) {
         var options = new List<string>(DefaultOptions);
@@ -164,27 +193,29 @@ public static class KernelCompiler {
     /// <param name="kernel">The kernel.</param>
     /// <param name="options">The full compiler options.</param>
     /// <param name="nvrtcVersion">The NVRTC version.</param>
+    /// <param name="format">The output format.</param>
     /// <returns>A lowercase hexadecimal SHA-256 hash.</returns>
-    internal static string ComputeCacheKey(KernelDescriptor kernel, IReadOnlyList<string> options, Version nvrtcVersion) {
-        var material = string.Join('\0', kernel.Source, kernel.EntryPoint, string.Join(' ', options), nvrtcVersion.ToString());
+    internal static string ComputeCacheKey(KernelDescriptor kernel, IReadOnlyList<string> options, Version nvrtcVersion, ModuleFormat format = ModuleFormat.Ptx) {
+        var material = string.Join('\0', kernel.Source, kernel.EntryPoint, string.Join(' ', options), nvrtcVersion.ToString(), format.ToString());
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
     }
 
     /// <summary>
-    /// Tries to read a PTX image from the disk cache.
+    /// Tries to read a module image from the disk cache.
     /// </summary>
     /// <param name="key">The cache key.</param>
-    /// <param name="ptx">The PTX image when found.</param>
-    /// <returns><c>true</c> if the image was found; otherwise, <c>false</c>.</returns>
-    internal static bool TryReadDiskCache(string key, out byte[] ptx) {
-        ptx = [];
-        var path = GetCachePath(key);
+    /// <param name="format">The output format.</param>
+    /// <param name="image">The module image when found.</param>
+    /// <returns><c>true</c> if a valid image was found; otherwise, <c>false</c>.</returns>
+    internal static bool TryReadDiskCache(string key, ModuleFormat format, out byte[] image) {
+        image = [];
+        var path = GetCachePath(key, format);
         if (path is null || !File.Exists(path))
             return false;
 
         try {
-            ptx = File.ReadAllBytes(path);
-            return ptx.Length > 0 && ptx[^1] == 0;
+            image = File.ReadAllBytes(path);
+            return IsValidImage(image, format);
         } catch (IOException) {
             return false;
         } catch (UnauthorizedAccessException) {
@@ -193,32 +224,61 @@ public static class KernelCompiler {
     }
 
     /// <summary>
-    /// Tries to write a PTX image to the disk cache. Failures are logged and ignored.
+    /// Tries to write a module image to the disk cache. Failures are logged and ignored.
     /// </summary>
     /// <param name="key">The cache key.</param>
-    /// <param name="ptx">The PTX image.</param>
-    internal static void TryWriteDiskCache(string key, byte[] ptx) {
-        var path = GetCachePath(key);
+    /// <param name="format">The output format.</param>
+    /// <param name="image">The module image.</param>
+    internal static void TryWriteDiskCache(string key, ModuleFormat format, byte[] image) {
+        var path = GetCachePath(key, format);
         if (path is null)
             return;
 
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllBytes(temp, ptx);
+            File.WriteAllBytes(temp, image);
             File.Move(temp, path, overwrite: true);
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
-            JanusRuntime.WriteLog($"[Janus] Could not write PTX cache: {ex.Message}");
+            JanusRuntime.WriteLog($"[Janus] Could not write module cache: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Checks that an image looks like valid PTX (null-terminated text) or CUBIN (an ELF file).
+    /// </summary>
+    /// <param name="image">The module image.</param>
+    /// <param name="format">The output format.</param>
+    /// <returns><c>true</c> if the image is valid; otherwise, <c>false</c>.</returns>
+    internal static bool IsValidImage(byte[] image, ModuleFormat format) {
+        var isElf = image.Length > 4 && image[0] == 0x7F && image[1] == (byte)'E' && image[2] == (byte)'L' && image[3] == (byte)'F';
+        return format == ModuleFormat.Cubin ? isElf : !isElf && image.Length > 0 && image[^1] == 0;
     }
 
     /// <summary>
     /// Gets the disk cache path for a key.
     /// </summary>
     /// <param name="key">The cache key.</param>
+    /// <param name="format">The output format.</param>
     /// <returns>The file path, or <c>null</c> when disk caching is disabled.</returns>
-    private static string? GetCachePath(string key) {
+    private static string? GetCachePath(string key, ModuleFormat format) {
         var directory = JanusRuntime.CacheDirectory;
-        return string.IsNullOrEmpty(directory) ? null : Path.Combine(directory, key + ".ptx");
+        return string.IsNullOrEmpty(directory) ? null : Path.Combine(directory, key + (format == ModuleFormat.Cubin ? ".cubin" : ".ptx"));
     }
+}
+
+/// <summary>
+/// The format of a compiled kernel module.
+/// </summary>
+public enum ModuleFormat {
+    /// <summary>
+    /// PTX: portable intermediate code that the driver compiles for the GPU when the module is loaded.
+    /// Requires a driver at least as new as the NVRTC that produced it.
+    /// </summary>
+    Ptx = 0,
+
+    /// <summary>
+    /// CUBIN: device machine code for one GPU architecture. Runs on any driver with the same CUDA major version.
+    /// </summary>
+    Cubin
 }

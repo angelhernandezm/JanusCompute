@@ -42,14 +42,18 @@ public sealed class CompiledKernel {
     /// </summary>
     /// <param name="descriptor">The kernel descriptor.</param>
     /// <param name="device">The device the module was loaded on.</param>
-    /// <param name="ptx">The null-terminated PTX image.</param>
-    internal CompiledKernel(KernelDescriptor descriptor, GpuDevice device, byte[] ptx) {
+    /// <param name="image">The CUBIN or null-terminated PTX image.</param>
+    /// <param name="format">The format of <paramref name="image" />.</param>
+    internal CompiledKernel(KernelDescriptor descriptor, GpuDevice device, byte[] image, ModuleFormat format) {
         Descriptor = descriptor;
         Device = device;
-        Ptx = ptx;
+        Image = image;
+        Format = format;
 
         device.MakeCurrent();
-        Module = device.Driver.ModuleLoadData(ptx);
+        Module = device.Driver.ModuleLoadData(image,
+            $"NVRTC {KernelCompiler.NvrtcVersion} produced PTX that the installed NVIDIA driver (CUDA {device.DriverVersion}) cannot load. " +
+            $"Update the NVIDIA driver, or set {Interop.NativeLibraryLocator.NvrtcPathVariable} to an NVRTC no newer than CUDA {device.DriverVersion}.");
         Function = device.Driver.ModuleGetFunction(Module, descriptor.EntryPoint);
     }
 
@@ -60,10 +64,16 @@ public sealed class CompiledKernel {
     public KernelDescriptor Descriptor { get; }
 
     /// <summary>
+    /// Gets the format the kernel was loaded in.
+    /// </summary>
+    /// <value>The module format.</value>
+    public ModuleFormat Format { get; }
+
+    /// <summary>
     /// Gets the PTX assembly text of the kernel.
     /// </summary>
-    /// <value>The PTX text.</value>
-    public string PtxText => Utf8.Decode(Ptx);
+    /// <value>The PTX text, or <c>null</c> when the kernel was loaded as CUBIN.</value>
+    public string? PtxText => Format == ModuleFormat.Ptx ? Utf8.Decode(Image) : null;
 
     /// <summary>
     /// Gets the device the module was loaded on.
@@ -72,10 +82,10 @@ public sealed class CompiledKernel {
     internal GpuDevice Device { get; }
 
     /// <summary>
-    /// Gets the null-terminated PTX image.
+    /// Gets the CUBIN or null-terminated PTX image.
     /// </summary>
-    /// <value>The PTX image.</value>
-    internal byte[] Ptx { get; }
+    /// <value>The module image.</value>
+    internal byte[] Image { get; }
 
     /// <summary>
     /// Gets the CUDA module handle.
