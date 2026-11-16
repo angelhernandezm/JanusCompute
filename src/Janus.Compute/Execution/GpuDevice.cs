@@ -95,10 +95,16 @@ public sealed class GpuDevice {
     public Version DriverVersion { get; }
 
     /// <summary>
-    /// Gets the NVRTC virtual architecture that matches this device, for example <c>compute_89</c>.
+    /// Gets the NVRTC virtual architecture that matches this device, for example <c>compute_89</c>. Used for PTX.
     /// </summary>
-    /// <value>The architecture.</value>
+    /// <value>The virtual architecture.</value>
     public string Architecture => $"compute_{ComputeCapability.Major}{ComputeCapability.Minor}";
+
+    /// <summary>
+    /// Gets the NVRTC real architecture of this device, for example <c>sm_89</c>. Used for CUBIN.
+    /// </summary>
+    /// <value>The real architecture.</value>
+    public string CubinArchitecture => $"sm_{ComputeCapability.Major}{ComputeCapability.Minor}";
 
     /// <summary>
     /// Gets the bound CUDA driver.

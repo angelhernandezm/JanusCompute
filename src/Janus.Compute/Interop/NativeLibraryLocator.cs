@@ -50,7 +50,7 @@ internal static class NativeLibraryLocator {
     /// <summary>
     /// The NVRTC major versions that are probed, newest first.
     /// </summary>
-    private static readonly int[] NvrtcMajorVersions = [13, 12, 11];
+    internal static readonly int[] NvrtcMajorVersions = [13, 12, 11];
 
     /// <summary>
     /// Tries to load the CUDA driver library (<c>nvcuda.dll</c> or <c>libcuda.so.1</c>).
@@ -63,13 +63,13 @@ internal static class NativeLibraryLocator {
     }
 
     /// <summary>
-    /// Tries to load the NVRTC library (for example <c>nvrtc64_120_0.dll</c> or <c>libnvrtc.so.12</c>).
+    /// Gets the NVRTC major versions to probe, newest first. NVRTC versions with a newer major version than
+    /// the driver are skipped: their output cannot be loaded by that driver.
     /// </summary>
-    /// <param name="handle">The library handle when successful.</param>
-    /// <param name="probed">The candidates that were probed.</param>
-    /// <returns><c>true</c> if the library was loaded; otherwise, <c>false</c>.</returns>
-    internal static bool TryLoadNvrtc(out IntPtr handle, out IReadOnlyList<string> probed) {
-        return TryLoad(GetNvrtcCandidates(), out handle, out probed);
+    /// <param name="driverMajor">The CUDA major version supported by the driver, or <c>null</c> when unknown.</param>
+    /// <returns>The major versions, in probing order.</returns>
+    internal static IReadOnlyList<int> GetNvrtcMajors(int? driverMajor) {
+        return driverMajor is { } max ? NvrtcMajorVersions.Where(major => major <= max).ToArray() : NvrtcMajorVersions;
     }
 
     /// <summary>
@@ -92,15 +92,18 @@ internal static class NativeLibraryLocator {
     /// <summary>
     /// Gets the candidate names and paths for the NVRTC library.
     /// </summary>
+    /// <param name="driverMajor">The CUDA major version supported by the driver, or <c>null</c> when unknown.</param>
     /// <returns>The candidates, in probing order.</returns>
-    internal static IEnumerable<string> GetNvrtcCandidates() {
+    internal static IEnumerable<string> GetNvrtcCandidates(int? driverMajor) {
+        var majors = GetNvrtcMajors(driverMajor);
+
         if (Environment.GetEnvironmentVariable(NvrtcPathVariable) is { Length: > 0 } overridePath)
             yield return overridePath;
 
         var cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
 
         if (OperatingSystem.IsWindows()) {
-            foreach (var major in NvrtcMajorVersions) {
+            foreach (var major in majors) {
                 var fileName = $"nvrtc64_{major}0_0.dll";
                 yield return fileName;
                 if (!string.IsNullOrEmpty(cudaPath)) {
@@ -109,9 +112,9 @@ internal static class NativeLibraryLocator {
                 }
             }
         } else {
-            yield return "libnvrtc.so";
-            foreach (var major in NvrtcMajorVersions)
+            foreach (var major in majors)
                 yield return $"libnvrtc.so.{major}";
+            yield return "libnvrtc.so";
 
             foreach (var root in new[] { cudaPath, "/usr/local/cuda" }) {
                 if (!string.IsNullOrEmpty(root)) {

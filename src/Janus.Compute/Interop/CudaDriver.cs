@@ -174,6 +174,16 @@ internal sealed unsafe class CudaDriver {
         }
     }
 
+    /// <summary>
+    /// Gets the CUDA version supported by the installed driver without initializing CUDA.
+    /// </summary>
+    /// <returns>The driver CUDA version, or <c>null</c> when no driver is installed.</returns>
+    internal static Version? TryGetDriverVersion() {
+        if (!TryCreate(out var driver, out _) || driver!.DriverGetVersion(out var version) != Success)
+            return null;
+        return new Version(version / 1000, version % 1000 / 10);
+    }
+
     /// <summary>Calls cuInit.</summary>
     /// <param name="flags">The initialization flags (must be 0).</param>
     /// <returns>The CUDA result code.</returns>
@@ -254,19 +264,18 @@ internal sealed unsafe class CudaDriver {
     /// <summary>Calls cuCtxSynchronize.</summary>
     internal void CtxSynchronize() => Check(_cuCtxSynchronize(), "cuCtxSynchronize");
 
-    /// <summary>Calls cuModuleLoadData with a null-terminated PTX image.</summary>
-    /// <param name="ptx">The null-terminated PTX image.</param>
+    /// <summary>Calls cuModuleLoadData with a CUBIN or null-terminated PTX image.</summary>
+    /// <param name="moduleImage">The CUBIN or null-terminated PTX image.</param>
+    /// <param name="unsupportedPtxHint">The hint reported when the driver is too old for the PTX.</param>
     /// <returns>The module handle.</returns>
-    internal IntPtr ModuleLoadData(byte[] ptx) {
+    internal IntPtr ModuleLoadData(byte[] moduleImage, string unsupportedPtxHint) {
         IntPtr module;
         int result;
-        fixed (byte* image = ptx)
+        fixed (byte* image = moduleImage)
             result = _cuModuleLoadData(&module, image);
 
-        if (result == ErrorUnsupportedPtxVersion) {
-            ThrowError(result, "cuModuleLoadData",
-                "The PTX was produced by an NVRTC that is newer than the installed NVIDIA driver. Update the driver, or point JANUS_NVRTC_PATH at an older NVRTC.");
-        }
+        if (result == ErrorUnsupportedPtxVersion)
+            ThrowError(result, "cuModuleLoadData", unsupportedPtxHint);
 
         Check(result, "cuModuleLoadData");
         return module;

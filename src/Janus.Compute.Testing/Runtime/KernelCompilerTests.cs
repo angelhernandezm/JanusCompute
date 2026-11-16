@@ -113,6 +113,42 @@ public class KernelCompilerTests {
     }
 
     /// <summary>
+    /// CUBIN output must be an ELF image for the requested architecture.
+    /// </summary>
+    [TestMethod]
+    public void CompileToCubin_RealArchitecture_ProducesElfImage() {
+        RequireNvrtc();
+        if (!KernelCompiler.SupportsCubin)
+            Assert.Inconclusive($"NVRTC {KernelCompiler.NvrtcVersion} cannot produce CUBIN.");
+
+        // Arrange
+        var kernel = new KernelDescriptor("Cubin", "k", """extern "C" __global__ void k(float* x) { x[threadIdx.x] = 2.0f; }""");
+
+        // Act
+        var cubin = KernelCompiler.CompileToCubin(kernel, "sm_75");
+
+        // Assert
+        Assert.IsTrue(KernelCompiler.IsValidImage(cubin, ModuleFormat.Cubin));
+        Assert.IsFalse(KernelCompiler.IsValidImage(cubin, ModuleFormat.Ptx));
+    }
+
+    /// <summary>
+    /// A virtual architecture cannot produce CUBIN, which must surface as an error rather than bad output.
+    /// </summary>
+    [TestMethod]
+    public void CompileToCubin_VirtualArchitecture_Throws() {
+        RequireNvrtc();
+        if (!KernelCompiler.SupportsCubin)
+            Assert.Inconclusive($"NVRTC {KernelCompiler.NvrtcVersion} cannot produce CUBIN.");
+
+        // Arrange
+        var kernel = new KernelDescriptor("Virtual", "k", """extern "C" __global__ void k(float* x) { }""");
+
+        // Act & Assert
+        Assert.Throws<JanusException>(() => KernelCompiler.CompileToCubin(kernel, "compute_75"));
+    }
+
+    /// <summary>
     /// The cache key must be stable and change with the source and options.
     /// </summary>
     [TestMethod]
@@ -129,6 +165,7 @@ public class KernelCompilerTests {
         var keyB = KernelCompiler.ComputeCacheKey(b, options, version);
         var keyFastMath = KernelCompiler.ComputeCacheKey(a, [.. options, "-use_fast_math"], version);
         var keyOtherNvrtc = KernelCompiler.ComputeCacheKey(a, options, new Version(13, 0));
+        var keyCubin = KernelCompiler.ComputeCacheKey(a, options, version, ModuleFormat.Cubin);
 
         // Assert
         Assert.AreEqual(keyA1, keyA2);
@@ -136,6 +173,7 @@ public class KernelCompilerTests {
         Assert.AreNotEqual(keyA1, keyB);
         Assert.AreNotEqual(keyA1, keyFastMath);
         Assert.AreNotEqual(keyA1, keyOtherNvrtc);
+        Assert.AreNotEqual(keyA1, keyCubin);
     }
 
     /// <summary>
@@ -152,12 +190,14 @@ public class KernelCompilerTests {
 
         try {
             // Act
-            KernelCompiler.TryWriteDiskCache("abc", ptx);
-            var found = KernelCompiler.TryReadDiskCache("abc", out var read);
+            KernelCompiler.TryWriteDiskCache("abc", ModuleFormat.Ptx, ptx);
+            var found = KernelCompiler.TryReadDiskCache("abc", ModuleFormat.Ptx, out var read);
+            var foundAsCubin = KernelCompiler.TryReadDiskCache("abc", ModuleFormat.Cubin, out _);
 
             // Assert
             Assert.IsTrue(found);
             CollectionAssert.AreEqual(ptx, read);
+            Assert.IsFalse(foundAsCubin);
         } finally {
             JanusRuntime.CacheDirectory = previous;
             if (Directory.Exists(directory))

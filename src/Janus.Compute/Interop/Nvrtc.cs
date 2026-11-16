@@ -73,6 +73,12 @@ internal sealed unsafe class Nvrtc {
     /// <summary>The nvrtcGetProgramLog function pointer.</summary>
     private readonly delegate* unmanaged<IntPtr, byte*, int> _nvrtcGetProgramLog;
 
+    /// <summary>The nvrtcGetCUBINSize function pointer, or null when NVRTC is older than 11.1.</summary>
+    private readonly delegate* unmanaged<IntPtr, nuint*, int> _nvrtcGetCUBINSize;
+
+    /// <summary>The nvrtcGetCUBIN function pointer, or null when NVRTC is older than 11.1.</summary>
+    private readonly delegate* unmanaged<IntPtr, byte*, int> _nvrtcGetCUBIN;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="Nvrtc" /> class.
     /// </summary>
@@ -88,6 +94,12 @@ internal sealed unsafe class Nvrtc {
         _nvrtcGetProgramLogSize = (delegate* unmanaged<IntPtr, nuint*, int>)NativeLibrary.GetExport(library, "nvrtcGetProgramLogSize");
         _nvrtcGetProgramLog = (delegate* unmanaged<IntPtr, byte*, int>)NativeLibrary.GetExport(library, "nvrtcGetProgramLog");
 
+        if (NativeLibrary.TryGetExport(library, "nvrtcGetCUBINSize", out var cubinSize) &&
+            NativeLibrary.TryGetExport(library, "nvrtcGetCUBIN", out var cubin)) {
+            _nvrtcGetCUBINSize = (delegate* unmanaged<IntPtr, nuint*, int>)cubinSize;
+            _nvrtcGetCUBIN = (delegate* unmanaged<IntPtr, byte*, int>)cubin;
+        }
+
         int major, minor;
         Check(_nvrtcVersion(&major, &minor), "nvrtcVersion");
         Version = new Version(major, minor);
@@ -100,40 +112,86 @@ internal sealed unsafe class Nvrtc {
     internal Version Version { get; }
 
     /// <summary>
-    /// Tries to load NVRTC and bind every function used by Janus Compute.
+    /// Gets a value indicating whether this NVRTC can produce CUBIN (device machine code) directly.
     /// </summary>
+    /// <value><c>true</c> if CUBIN output is supported; otherwise, <c>false</c>.</value>
+    internal bool SupportsCubin => _nvrtcGetCUBIN != null;
+
+    /// <summary>
+    /// Tries to load an NVRTC that is compatible with the installed driver and bind every function used by Janus Compute.
+    /// </summary>
+    /// <param name="driverVersion">The CUDA version supported by the driver, or <c>null</c> when no driver is installed.</param>
     /// <param name="nvrtc">The bound library when successful.</param>
     /// <param name="failureReason">The reason for the failure, when unsuccessful.</param>
     /// <returns><c>true</c> if NVRTC was loaded and bound; otherwise, <c>false</c>.</returns>
-    internal static bool TryCreate(out Nvrtc? nvrtc, out string? failureReason) {
+    /// <remarks>
+    /// An NVRTC with a newer major version than the driver is skipped (unless it was chosen explicitly with
+    /// <c>JANUS_NVRTC_PATH</c>), because the driver cannot load code it produces.
+    /// </remarks>
+    internal static bool TryCreate(Version? driverVersion, out Nvrtc? nvrtc, out string? failureReason) {
         nvrtc = null;
+        var notes = new List<string>();
+        var overridePath = Environment.GetEnvironmentVariable(NativeLibraryLocator.NvrtcPathVariable);
 
-        if (!NativeLibraryLocator.TryLoadNvrtc(out var library, out var probed)) {
-            failureReason = $"NVRTC library not found (probed: {string.Join(", ", probed)}). Install the CUDA Toolkit or the NVRTC redistributable, or set {NativeLibraryLocator.NvrtcPathVariable}.";
-            return false;
-        }
+        foreach (var candidate in NativeLibraryLocator.GetNvrtcCandidates(driverVersion?.Major)) {
+            if (!NativeLibrary.TryLoad(candidate, out var library)) {
+                notes.Add(candidate);
+                continue;
+            }
 
-        try {
-            nvrtc = new Nvrtc(library);
+            Nvrtc loaded;
+            try {
+                loaded = new Nvrtc(library);
+            } catch (EntryPointNotFoundException ex) {
+                notes.Add($"{candidate} (incompatible: {ex.Message})");
+                continue;
+            }
+
+            var isOverride = !string.IsNullOrEmpty(overridePath) && candidate == overridePath;
+            if (!isOverride && driverVersion is not null && !IsCompatible(loaded.Version, driverVersion)) {
+                notes.Add($"{candidate} (NVRTC {loaded.Version} is newer than the driver's CUDA {driverVersion})");
+                NativeLibrary.Free(library);
+                continue;
+            }
+
+            nvrtc = loaded;
             failureReason = null;
+            JanusRuntime.WriteLog($"[Janus] Using NVRTC {loaded.Version} from {candidate}" +
+                (driverVersion is null ? "." : $" (driver supports CUDA {driverVersion})."));
             return true;
-        } catch (EntryPointNotFoundException ex) {
-            failureReason = $"NVRTC library is incompatible: {ex.Message}";
-            return false;
         }
+
+        failureReason = $"No compatible NVRTC library found (probed: {string.Join(", ", notes)}). Install a CUDA Toolkit or NVRTC redistributable " +
+            (driverVersion is null ? string.Empty : $"no newer than CUDA {driverVersion.Major}.x ") +
+            $"or set {NativeLibraryLocator.NvrtcPathVariable}.";
+        return false;
     }
 
     /// <summary>
-    /// Compiles CUDA C++ source to PTX.
+    /// Determines whether code produced by an NVRTC version can be loaded by a driver. CUDA guarantees
+    /// compatibility within a major version for device machine code (CUBIN), but not across major versions.
+    /// </summary>
+    /// <param name="nvrtcVersion">The NVRTC version.</param>
+    /// <param name="driverVersion">The CUDA version supported by the driver.</param>
+    /// <returns><c>true</c> if the versions are compatible; otherwise, <c>false</c>.</returns>
+    internal static bool IsCompatible(Version nvrtcVersion, Version driverVersion) => nvrtcVersion.Major <= driverVersion.Major;
+
+    /// <summary>
+    /// Compiles CUDA C++ source to PTX, or to CUBIN when <paramref name="cubin" /> is <c>true</c>.
     /// </summary>
     /// <param name="source">The CUDA C++ source.</param>
     /// <param name="programName">The program name used in compiler diagnostics.</param>
-    /// <param name="options">The compiler options.</param>
-    /// <param name="ptx">The null-terminated PTX image when compilation succeeds.</param>
+    /// <param name="options">The compiler options. CUBIN output requires a real architecture such as <c>--gpu-architecture=sm_86</c>.</param>
+    /// <param name="cubin"><c>true</c> to return device machine code (CUBIN); <c>false</c> to return PTX.</param>
+    /// <param name="image">The CUBIN or null-terminated PTX image when compilation succeeds.</param>
     /// <param name="log">The compiler log.</param>
     /// <returns><c>true</c> if compilation succeeded; otherwise, <c>false</c>.</returns>
     /// <exception cref="JanusCudaException">An NVRTC call failed for a reason other than a compilation error.</exception>
-    internal bool Compile(string source, string programName, IReadOnlyList<string> options, out byte[] ptx, out string log) {
+    /// <exception cref="System.NotSupportedException">CUBIN output was requested from an NVRTC older than 11.1.</exception>
+    internal bool Compile(string source, string programName, IReadOnlyList<string> options, bool cubin, out byte[] image, out string log) {
+        if (cubin && !SupportsCubin)
+            throw new NotSupportedException($"NVRTC {Version} cannot produce CUBIN.");
+
         var sourceBytes = Utf8.NullTerminated(source);
         var nameBytes = Utf8.NullTerminated(programName);
         var optionHandles = new GCHandle[options.Count];
@@ -158,17 +216,24 @@ internal sealed unsafe class Nvrtc {
                 log = GetLog(program);
 
                 if (result == ErrorCompilation) {
-                    ptx = [];
+                    image = [];
                     return false;
                 }
 
                 Check(result, "nvrtcCompileProgram");
 
                 nuint size;
-                Check(_nvrtcGetPTXSize(program, &size), "nvrtcGetPTXSize");
-                ptx = new byte[(int)size];
-                fixed (byte* buffer = ptx)
-                    Check(_nvrtcGetPTX(program, buffer), "nvrtcGetPTX");
+                if (cubin) {
+                    Check(_nvrtcGetCUBINSize(program, &size), "nvrtcGetCUBINSize");
+                    image = new byte[(int)size];
+                    fixed (byte* buffer = image)
+                        Check(_nvrtcGetCUBIN(program, buffer), "nvrtcGetCUBIN");
+                } else {
+                    Check(_nvrtcGetPTXSize(program, &size), "nvrtcGetPTXSize");
+                    image = new byte[(int)size];
+                    fixed (byte* buffer = image)
+                        Check(_nvrtcGetPTX(program, buffer), "nvrtcGetPTX");
+                }
 
                 return true;
             } finally {

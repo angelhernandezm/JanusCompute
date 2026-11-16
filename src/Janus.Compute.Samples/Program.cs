@@ -132,8 +132,8 @@ internal static class Program {
         Header("Environment");
         Console.WriteLine($"GPU available : {JanusRuntime.IsGpuAvailable}");
         Console.WriteLine(JanusRuntime.Device is { } device ? $"Device        : {device}" : $"Reason        : {JanusRuntime.GpuUnavailableReason}");
-        Console.WriteLine($"NVRTC         : {(KernelCompiler.IsAvailable ? KernelCompiler.NvrtcVersion!.ToString() : KernelCompiler.UnavailableReason)}");
-        Console.WriteLine($"PTX cache     : {JanusRuntime.CacheDirectory ?? "(disabled)"}");
+        Console.WriteLine($"NVRTC         : {(KernelCompiler.IsAvailable ? $"{KernelCompiler.NvrtcVersion} (CUBIN {(KernelCompiler.SupportsCubin ? "supported" : "not supported")})" : KernelCompiler.UnavailableReason)}");
+        Console.WriteLine($"Kernel cache  : {JanusRuntime.CacheDirectory ?? "(disabled)"}");
         Console.WriteLine($"Mode override : {JanusRuntime.ModeOverride?.ToString() ?? Environment.GetEnvironmentVariable(JanusRuntime.ModeVariable) ?? "(none)"}");
     }
 

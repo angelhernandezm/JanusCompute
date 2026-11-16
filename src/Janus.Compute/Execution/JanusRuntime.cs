@@ -150,8 +150,8 @@ public static class JanusRuntime {
             return loaded;
 
         var device = Device ?? throw new JanusGpuUnavailableException(GpuUnavailableReason ?? "No GPU is available.");
-        var ptx = CompileForDevice(descriptor, device, out var key);
-        var entry = LoadedKernels.GetOrAdd(key, _ => new Lazy<CompiledKernel>(() => new CompiledKernel(descriptor, device, ptx)));
+        var image = CompileForDevice(descriptor, device, out var format, out var key);
+        var entry = LoadedKernels.GetOrAdd(key, _ => new Lazy<CompiledKernel>(() => new CompiledKernel(descriptor, device, image, format)));
 
         try {
             loaded = entry.Value;
@@ -195,21 +195,42 @@ public static class JanusRuntime {
     internal static void WriteLog(string message) => Log?.Invoke(message);
 
     /// <summary>
-    /// Compiles a kernel for the device architecture, falling back to the NVRTC default architecture
-    /// when NVRTC is older than the device.
+    /// Compiles a kernel for the device. CUBIN for the exact GPU architecture is preferred, because it
+    /// loads on any driver with the same CUDA major version; PTX for the device architecture, then PTX for
+    /// the NVRTC default architecture, are used when NVRTC cannot target the GPU directly.
     /// </summary>
     /// <param name="descriptor">The kernel descriptor.</param>
     /// <param name="device">The device.</param>
+    /// <param name="format">The format of the returned image.</param>
     /// <param name="key">The compilation cache key.</param>
-    /// <returns>The PTX image.</returns>
-    private static byte[] CompileForDevice(KernelDescriptor descriptor, GpuDevice device, out string key) {
-        try {
-            return KernelCompiler.Compile(descriptor, device.Architecture, out key);
-        } catch (Exception ex) when (ex is JanusCudaException { Operation: "nvrtcCompileProgram" } ||
-                                     ex is JanusCompilationException compile && compile.CompilerLog.Contains("gpu-architecture", StringComparison.OrdinalIgnoreCase)) {
-            WriteLog($"[Janus] NVRTC {KernelCompiler.NvrtcVersion} does not support {device.Architecture}; using its default architecture.");
-            return KernelCompiler.Compile(descriptor, null, out key);
+    /// <returns>The module image.</returns>
+    private static byte[] CompileForDevice(KernelDescriptor descriptor, GpuDevice device, out ModuleFormat format, out string key) {
+        if (KernelCompiler.SupportsCubin) {
+            try {
+                format = ModuleFormat.Cubin;
+                return KernelCompiler.Compile(descriptor, device.CubinArchitecture, format, out key);
+            } catch (Exception ex) when (IsArchitectureUnsupported(ex)) {
+                WriteLog($"[Janus] NVRTC {KernelCompiler.NvrtcVersion} cannot target {device.CubinArchitecture}; falling back to PTX.");
+            }
         }
+
+        format = ModuleFormat.Ptx;
+        try {
+            return KernelCompiler.Compile(descriptor, device.Architecture, format, out key);
+        } catch (Exception ex) when (IsArchitectureUnsupported(ex)) {
+            WriteLog($"[Janus] NVRTC {KernelCompiler.NvrtcVersion} does not support {device.Architecture}; using its default architecture.");
+            return KernelCompiler.Compile(descriptor, null, format, out key);
+        }
+    }
+
+    /// <summary>
+    /// Determines whether an exception means NVRTC rejected the requested GPU architecture.
+    /// </summary>
+    /// <param name="ex">The exception.</param>
+    /// <returns><c>true</c> if the architecture is unsupported; otherwise, <c>false</c>.</returns>
+    private static bool IsArchitectureUnsupported(Exception ex) {
+        return ex is JanusCudaException { Operation: "nvrtcCompileProgram" } ||
+               ex is JanusCompilationException compile && compile.CompilerLog.Contains("gpu-architecture", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
