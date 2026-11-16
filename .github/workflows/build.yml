@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: [ master, "feature/**" ]
+  pull_request:
+    branches: [ master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # NVRTC lets the tests compile every kernel to PTX. There is no GPU on hosted runners,
+      # so launch tests are reported as skipped (inconclusive) and the CPU paths are tested instead.
+      - name: Install NVRTC
+        run: sudo apt-get update && sudo apt-get install -y libnvrtc12 libnvrtc-builtins12.0
+
+      - name: Build
+        run: dotnet build src/JanusCompute.slnx -c Release
+
+      - name: Test
+        run: dotnet test src/JanusCompute.slnx -c Release --no-build
+        env:
+          JANUS_CACHE_DIR: none
+
+      - name: Pack
+        run: dotnet pack src/Janus.Compute/Janus.Compute.csproj -c Release --no-build -o artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget
+          path: artifacts/*
