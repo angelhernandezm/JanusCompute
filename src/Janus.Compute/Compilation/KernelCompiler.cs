@@ -149,8 +149,13 @@ public static class KernelCompiler {
         ArgumentNullException.ThrowIfNull(kernel);
 
         var nvrtc = NvrtcLibrary.Value.Nvrtc ?? throw new JanusGpuUnavailableException(UnavailableReason ?? "NVRTC is not available.");
-        var options = BuildOptions(kernel, architecture);
+        var debugInfo = JanusRuntime.DebugInfo;
+        var options = BuildOptions(kernel, architecture, debugInfo);
         key = ComputeCacheKey(kernel, options, nvrtc.Version, format);
+
+        // With debug information, the program name is the path of a real file holding the source,
+        // because that name is what the debug information records as the source file.
+        var programName = debugInfo == KernelDebugInfo.None ? kernel.Name + ".cu" : WriteSourceFile(kernel);
 
         if (MemoryCache.TryGetValue(key, out var cached))
             return cached;
@@ -161,7 +166,7 @@ public static class KernelCompiler {
             return cached;
         }
 
-        if (!nvrtc.Compile(kernel.Source, kernel.Name + ".cu", options, format == ModuleFormat.Cubin, out var image, out var log))
+        if (!nvrtc.Compile(kernel.Source, programName, options, format == ModuleFormat.Cubin, out var image, out var log))
             throw new JanusCompilationException(kernel.Name, log);
 
         if (log.Length > 0)
@@ -178,13 +183,51 @@ public static class KernelCompiler {
     /// </summary>
     /// <param name="kernel">The kernel.</param>
     /// <param name="architecture">The target architecture, or <c>null</c>.</param>
+    /// <param name="debugInfo">The debug information level.</param>
     /// <returns>The compiler options.</returns>
-    internal static IReadOnlyList<string> BuildOptions(KernelDescriptor kernel, string? architecture) {
+    internal static IReadOnlyList<string> BuildOptions(KernelDescriptor kernel, string? architecture, KernelDebugInfo debugInfo = KernelDebugInfo.None) {
         var options = new List<string>(DefaultOptions);
         if (!string.IsNullOrEmpty(architecture))
             options.Add($"--gpu-architecture={architecture}");
+
+        switch (debugInfo) {
+            case KernelDebugInfo.LineInfo:
+                options.Add("-lineinfo");
+                break;
+            case KernelDebugInfo.Full:
+                options.Add("-G");
+                options.Add("-lineinfo");
+                break;
+        }
+
         options.AddRange(kernel.CompilerOptions);
         return options;
+    }
+
+    /// <summary>
+    /// Writes a kernel's source to <see cref="JanusRuntime.KernelSourceDirectory" /> so that Nsight tools can open it.
+    /// The file name includes a hash of the source, so different versions of a kernel do not overwrite each other.
+    /// </summary>
+    /// <param name="kernel">The kernel.</param>
+    /// <returns>The full path of the source file.</returns>
+    internal static string WriteSourceFile(KernelDescriptor kernel) {
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(kernel.Source)))[..8];
+        var invalid = Path.GetInvalidFileNameChars();
+        var safeName = new string(kernel.Name.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) || c is '[' or ']' or '*' ? '_' : c).ToArray());
+        var path = Path.GetFullPath(Path.Combine(JanusRuntime.KernelSourceDirectory, $"{safeName}_{hash}.cu"));
+
+        try {
+            if (!File.Exists(path)) {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, kernel.Source);
+            }
+
+            JanusRuntime.WriteLog($"[Janus] Kernel source for {kernel.Name} written to {path}");
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            JanusRuntime.WriteLog($"[Janus] Could not write kernel source for debugging: {ex.Message}");
+        }
+
+        return path;
     }
 
     /// <summary>

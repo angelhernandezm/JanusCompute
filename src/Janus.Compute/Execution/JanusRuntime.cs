@@ -50,6 +50,16 @@ public static class JanusRuntime {
     public const string CacheDirectoryVariable = "JANUS_CACHE_DIR";
 
     /// <summary>
+    /// Environment variable that sets <see cref="DebugInfo" /> (<c>none</c>, <c>lineinfo</c> or <c>full</c>).
+    /// </summary>
+    public const string KernelDebugVariable = "JANUS_KERNEL_DEBUG";
+
+    /// <summary>
+    /// Environment variable that sets <see cref="KernelSourceDirectory" />.
+    /// </summary>
+    public const string KernelSourceDirectoryVariable = "JANUS_KERNEL_SOURCE_DIR";
+
+    /// <summary>
     /// Lazily opened default GPU.
     /// </summary>
     private static readonly Lazy<(GpuDevice? Device, string? Failure)> DefaultDevice = new(OpenDefaultDevice);
@@ -74,6 +84,15 @@ public static class JanusRuntime {
             _ when configured.Equals("none", StringComparison.OrdinalIgnoreCase) => null,
             _ => configured
         };
+
+        DebugInfo = Enum.TryParse<KernelDebugInfo>(Environment.GetEnvironmentVariable(KernelDebugVariable), ignoreCase: true, out var debug)
+            ? debug
+            : KernelDebugInfo.None;
+
+        var sourceDirectory = Environment.GetEnvironmentVariable(KernelSourceDirectoryVariable);
+        KernelSourceDirectory = string.IsNullOrEmpty(sourceDirectory)
+            ? Path.Combine(Path.GetTempPath(), "JanusCompute", "sources")
+            : sourceDirectory;
     }
 
     /// <summary>
@@ -94,6 +113,20 @@ public static class JanusRuntime {
     /// </summary>
     /// <value>The log callback.</value>
     public static Action<string>? Log { get; set; }
+
+    /// <summary>
+    /// Gets or sets the debug information compiled into kernels for NVIDIA Nsight tools.
+    /// Set it before the first kernel call; kernels already compiled keep their settings.
+    /// </summary>
+    /// <value>The debug information level. Defaults to the <c>JANUS_KERNEL_DEBUG</c> environment variable, or <see cref="KernelDebugInfo.None" />.</value>
+    public static KernelDebugInfo DebugInfo { get; set; }
+
+    /// <summary>
+    /// Gets or sets the directory where kernel sources are written when <see cref="DebugInfo" /> is enabled,
+    /// so debuggers and profilers can open them.
+    /// </summary>
+    /// <value>The kernel source directory. Defaults to <c>%TEMP%/JanusCompute/sources</c>.</value>
+    public static string KernelSourceDirectory { get; set; }
 
     /// <summary>
     /// Gets a value indicating whether a CUDA device, the CUDA driver and NVRTC are all available.
