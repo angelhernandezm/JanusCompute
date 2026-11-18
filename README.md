@@ -1,5 +1,9 @@
 # JanusCompute
 
+[![build](https://github.com/angelhernandezm/JanusCompute/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/angelhernandezm/JanusCompute/actions/workflows/build.yml)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Run C# methods on NVIDIA and Intel GPUs by decorating them with attributes. Kernels are written as CUDA C++ or OpenCL C strings and compiled at runtime — by NVRTC on NVIDIA GPUs, by the device driver on Intel GPUs — while a C# reference implementation serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.
 
 Like the two-faced Roman god it is named after, every Janus kernel has two faces: a **GPU kernel** (CUDA C++ for NVIDIA, OpenCL C for Intel and other GPUs) and a **C# reference implementation** that runs on the CPU when no GPU is available — or alongside the GPU, to prove the results match.
@@ -87,7 +91,7 @@ OpenCL notes: kernels cannot take `bool` arguments (use `int`), and OpenCL C 1.2
 | Mode | Behavior |
 |---|---|
 | `Auto` (default) | GPU when available and the work size is at least `MinimumGpuWorkItems`; otherwise CPU |
-| `Gpu` | Always GPU; throws `JanusGpuUnavailableException` when there is none |
+| `Gpu` | Always the first available backend the kernel has source for; throws `JanusGpuUnavailableException` when there is none |
 | `Cpu` | Always the C# reference implementation |
 | `Verify` | GPU **and** CPU, comparing every output; throws `JanusVerificationException` on mismatch |
 
@@ -97,7 +101,7 @@ Precedence: `JanusRuntime.ModeOverride` › `JANUS_MODE` environment variable �
 
 | Property | Description |
 |---|---|
-| `EntryPoint` | Name of the `extern "C" __global__` function (required) |
+| `EntryPoint` | Name of the kernel function (required): `extern "C" __global__` in CUDA, `__kernel` in OpenCL. Both sources use the same name |
 | `Source` / `SourceFile` | CUDA C++ inline, or a `.cu` file added as `<AdditionalFiles>` (at most one) |
 | `OpenClSource` / `OpenClSourceFile` | OpenCL C inline, or a `.cl` file added as `<AdditionalFiles>` (at most one). At least one language is required |
 | `CpuFallback` | CPU reference method name; defaults to `{MethodName}Cpu` |
@@ -109,7 +113,7 @@ Precedence: `JanusRuntime.ModeOverride` › `JANUS_MODE` environment variable �
 | `CompilerOptions` | Extra NVRTC options, e.g. `-use_fast_math` |
 | `OpenClCompilerOptions` | Extra OpenCL build options, e.g. `-cl-fast-relaxed-math` |
 
-**Parameters** map one-to-one, in order, to kernel parameters. Arrays of primitive numeric types become device pointers: inputs by default, `[Output]` (copied back, device memory zeroed first) or `[InOut]` (copied both ways). Primitive scalars (`float`, `double`, integers, `bool`) are passed by value.
+**Parameters** map one-to-one, in order, to kernel parameters. Arrays of primitive numeric types become device pointers: inputs by default, `[Output]` (copied back, device memory zeroed first) or `[InOut]` (copied both ways). Primitive scalars (`float`, `double`, integers, `bool`) are passed by value; OpenCL kernels cannot take `bool`, so use `int` for flags in kernels with OpenCL source.
 
 ## Kernels built at runtime
 
@@ -126,7 +130,7 @@ string ptx = KernelCompiler.CompileToPtxText(descriptor, "compute_86");   // NVR
 byte[] cubin = KernelCompiler.CompileToCubin(descriptor, "sm_86");        // machine code for one GPU
 ```
 
-The samples include `FormulaKernel`, which turns a formula typed by a user (`sin(x) * exp(-x / 10) + 0.5 * x ^ 2`) into a CUDA kernel, an OpenCL kernel and a CPU evaluator. The formula is parsed against a whitelisted grammar and the CUDA code is generated from the parse tree, so user input can never inject arbitrary device code. **Never compile untrusted strings directly.**
+The samples include `FormulaKernel`, which turns a formula typed by a user (`sin(x) * exp(-x / 10) + 0.5 * x ^ 2`) into a CUDA kernel, an OpenCL kernel and a CPU evaluator. The formula is parsed against a whitelisted grammar and the kernel code (CUDA and OpenCL) is generated from the parse tree, so user input can never inject arbitrary device code. **Never compile untrusted strings directly.**
 
 ## Compile-time diagnostics
 
@@ -152,7 +156,7 @@ The samples include `FormulaKernel`, which turns a formula typed by a user (`sin
 | Setting | Environment variable | Default |
 |---|---|---|
 | `JanusRuntime.ModeOverride` | `JANUS_MODE` | none |
-| `JanusRuntime.CacheDirectory` | `JANUS_CACHE_DIR` (`none` disables) | `LocalApplicationData/JanusCompute/ptx` (CUBIN and PTX) |
+| `JanusRuntime.CacheDirectory` | `JANUS_CACHE_DIR` (`none` disables) | `LocalApplicationData/JanusCompute/ptx`: CUDA modules (CUBIN and PTX). OpenCL kernels are cached in memory per device; GPU drivers keep their own on-disk cache |
 | `JanusRuntime.Log` | — | none |
 | `JanusRuntime.DebugInfo` | `JANUS_KERNEL_DEBUG` (`none`, `lineinfo`, `full`) | `none` |
 | `JanusRuntime.KernelSourceDirectory` | `JANUS_KERNEL_SOURCE_DIR` | `%TEMP%/JanusCompute/sources` |
@@ -179,8 +183,40 @@ With debug information enabled, Janus writes each kernel's source to `JANUS_KERN
 Tips:
 - Set `JANUS_MODE=Gpu` so `Auto` cannot choose the CPU for small inputs (Black-Scholes in the samples stays on the CPU below 10,000 options).
 - Profile or debug the built executable (`Janus.Compute.Samples.exe`) directly rather than `dotnet run`, which starts a separate build process first.
-- To set breakpoints, open the `.cu` file from the kernel source directory (`--verbose` prints its path). Point `JANUS_KERNEL_SOURCE_DIR` at a fixed folder so the path stays the same between runs.
+- To set breakpoints, open the `.cu` (CUDA) or `.cl` (OpenCL) file from the kernel source directory (`--verbose` prints its path). Point `JANUS_KERNEL_SOURCE_DIR` at a fixed folder so the path stays the same between runs.
 - The samples accept `--kernel-debug lineinfo|full` as a shortcut.
+
+## Samples
+
+`src/Janus.Compute.Samples` is a command-line app that runs every sample kernel and reports where it ran:
+
+| Command | What it does |
+|---|---|
+| `info` | Backend order, availability of each backend, every OpenCL device (the selected one marked `*`), NVRTC version |
+| `all` (default) | Runs every demo below |
+| `saxpy`, `blackscholes`, `montecarlo`, `matmul` | Individual kernels |
+| `formula "<expr>"` | Compiles a formula in `x` at runtime for CUDA and OpenCL |
+| `ptx "<expr>"` | Prints the CUDA source and PTX generated for a formula (needs NVRTC only) |
+| `opencl "<expr>"` | Prints the OpenCL source generated for a formula and builds it on the OpenCL device |
+
+| Option | Values |
+|---|---|
+| `--mode` | `Auto` (default), `Gpu`, `Cpu`, `Verify` |
+| `--backend` | `cuda,opencl` (default), `opencl`, `cuda`, `opencl,cuda` |
+| `--opencl-device` | `gpu` (default), `cpu`, `any`, or part of a device name |
+| `--size` | Problem size (default 1,000,000) |
+| `--kernel-debug` | `none`, `lineinfo`, `full` |
+| `--verbose` | Prints device selection, compilations, cache hits and verification results |
+
+For example, to check each GPU of a laptop with an NVIDIA and an Intel GPU against the C# reference:
+
+```bash
+dotnet run --project src/Janus.Compute.Samples -- all --backend cuda --mode Verify --verbose
+```
+
+```bash
+dotnet run --project src/Janus.Compute.Samples -- all --backend opencl --mode Verify --verbose
+```
 
 ## Requirements
 
@@ -230,9 +266,9 @@ Tests that need NVRTC, OpenCL or a GPU are reported as skipped (inconclusive) wh
 
 ## Background
 
-JanusCompute evolves an earlier prototype, [Native-dotNet-Metaprogramming](https://github.com/angelhernandezm/Native-dotNet-Metaprogramming), which ran attribute-decorated C# methods on the GPU through .NET Remoting interception and C++ AMP. Both technologies have since been retired; JanusCompute replaces them with compile-time source generation and runtime compilation through NVRTC.
+JanusCompute evolves an earlier prototype, [Native-dotNet-Metaprogramming](https://github.com/angelhernandezm/Native-dotNet-Metaprogramming), which ran attribute-decorated C# methods on the GPU through .NET Remoting interception and C++ AMP. Both technologies have since been retired; JanusCompute replaces them with compile-time source generation and runtime compilation through NVRTC (NVIDIA) and OpenCL (Intel and other GPUs).
 
-CUDA and NVRTC are trademarks of NVIDIA Corporation. JanusCompute is an independent project and is not affiliated with NVIDIA.
+CUDA, NVRTC and Nsight are trademarks of NVIDIA Corporation. Intel, Arc, oneAPI and VTune are trademarks of Intel Corporation. OpenCL is a trademark of Apple Inc. used by permission by Khronos. JanusCompute is an independent project and is not affiliated with NVIDIA, Intel, Apple or Khronos.
 
 ## License
 
