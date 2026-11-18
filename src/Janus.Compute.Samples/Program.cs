@@ -53,10 +53,13 @@ internal static class Program {
           matmul               Dense matrix multiplication
           formula "<expr>"     Compile a formula in x at runtime, e.g. "sin(x) * exp(-x / 10)"
           ptx "<expr>"         Print the CUDA source and PTX generated for a formula (needs NVRTC only)
+          opencl "<expr>"      Print the OpenCL source generated for a formula and build it on the OpenCL device
           all                  Run every demo (default)
 
         Options:
           --mode <mode>        Auto (default), Gpu, Cpu or Verify
+          --backend <list>     Backend order: cuda,opencl (default), opencl, cuda or opencl,cuda
+          --opencl-device <d>  OpenCL device: gpu (default, Intel first), cpu, any, or part of a device name
           --size <n>           Problem size (default 1000000)
           --verbose            Print Janus diagnostics (compilations, cache hits, verification)
           --kernel-debug <l>   Debug info for Nsight: none (default), lineinfo (profiling) or full (debugging)
@@ -78,6 +81,12 @@ internal static class Program {
                     break;
                 case "--size" when i + 1 < args.Length:
                     size = int.Parse(args[++i]);
+                    break;
+                case "--backend" when i + 1 < args.Length:
+                    JanusRuntime.BackendOrder = JanusRuntime.ParseBackendOrder(args[++i]) ?? throw new FormatException($"Unknown backend list '{args[i]}'.");
+                    break;
+                case "--opencl-device" when i + 1 < args.Length:
+                    JanusRuntime.OpenClDeviceSelector = args[++i];
                     break;
                 case "--kernel-debug" when i + 1 < args.Length:
                     JanusRuntime.DebugInfo = Enum.Parse<KernelDebugInfo>(args[++i], ignoreCase: true);
@@ -106,6 +115,7 @@ internal static class Program {
                 case "matmul": MatrixMultiply(); break;
                 case "formula": Formula(formula, size); break;
                 case "ptx": Ptx(formula); break;
+                case "opencl": OpenCl(formula); break;
                 case "all":
                     Info();
                     Saxpy(size);
@@ -135,7 +145,15 @@ internal static class Program {
     private static void Info() {
         Header("Environment");
         Console.WriteLine($"GPU available : {JanusRuntime.IsGpuAvailable}");
-        Console.WriteLine(JanusRuntime.Device is { } device ? $"Device        : {device}" : $"Reason        : {JanusRuntime.GpuUnavailableReason}");
+        Console.WriteLine($"Backend order : {string.Join(" > ", JanusRuntime.BackendOrder)} > CPU");
+        foreach (var status in JanusRuntime.GetBackendStatus())
+            Console.WriteLine($"  {status.Backend,-11} : {(status.IsAvailable ? "available, " : "unavailable, ")}{status.Details}");
+
+        var openClDevices = JanusRuntime.GetOpenClDevices();
+        Console.WriteLine($"OpenCL devices: {(openClDevices.Count == 0 ? "none" : string.Empty)}");
+        foreach (var openClDevice in openClDevices)
+            Console.WriteLine($"  {(openClDevice.Name == JanusRuntime.OpenClDevice?.Name ? "*" : " ")} {openClDevice}");
+        Console.WriteLine($"OpenCL select : {JanusRuntime.OpenClDeviceSelector}");
         Console.WriteLine($"NVRTC         : {(KernelCompiler.IsAvailable ? $"{KernelCompiler.NvrtcVersion} (CUBIN {(KernelCompiler.SupportsCubin ? "supported" : "not supported")})" : KernelCompiler.UnavailableReason)}");
         Console.WriteLine($"Kernel cache  : {JanusRuntime.CacheDirectory ?? "(disabled)"}");
         Console.WriteLine($"Kernel debug  : {JanusRuntime.DebugInfo}{(JanusRuntime.DebugInfo == KernelDebugInfo.None ? string.Empty : $" (sources in {JanusRuntime.KernelSourceDirectory})")}");
@@ -225,6 +243,7 @@ internal static class Program {
         var kernel = new FormulaKernel(formula);
         Console.WriteLine($"Formula : {kernel.Formula}");
         Console.WriteLine($"CUDA    : {kernel.CudaExpression}");
+        Console.WriteLine($"OpenCL  : {kernel.OpenClExpression}");
 
         var input = Enumerable.Range(0, n).Select(i => i / 1000f).ToArray();
         float[] results = [];
@@ -240,9 +259,22 @@ internal static class Program {
     private static void Ptx(string formula) {
         var kernel = new FormulaKernel(formula);
         Header("CUDA source");
-        Console.WriteLine(kernel.Source);
+        Console.WriteLine(kernel.CudaSource);
         Header("PTX");
         Console.WriteLine(KernelCompiler.CompileToPtxText(kernel.Descriptor, JanusRuntime.Device?.Architecture));
+    }
+
+    /// <summary>
+    /// Prints the OpenCL source generated for a formula and builds it on the selected OpenCL device.
+    /// </summary>
+    /// <param name="formula">The formula in x.</param>
+    private static void OpenCl(string formula) {
+        var kernel = new FormulaKernel(formula);
+        Header("OpenCL source");
+        Console.WriteLine(kernel.OpenClSource);
+        Header("Build");
+        var compiled = (OpenClCompiledKernel)JanusRuntime.GetKernel(kernel.Descriptor, ComputeBackend.OpenCl);
+        Console.WriteLine($"Built for {compiled.Device} with work-group size {compiled.WorkGroupSize}.");
     }
 
     /// <summary>
@@ -268,7 +300,22 @@ internal static class Program {
         watch.Restart();
         action();
         var note = mode == ExecutionMode.Cpu ? string.Empty : " (includes kernel compilation)";
-        Console.WriteLine($"Ran on {mode}: first call {first:F1} ms{note}, second call {watch.Elapsed.TotalMilliseconds:F1} ms");
+        Console.WriteLine($"Ran on {DescribeTarget(mode)}: first call {first:F1} ms{note}, second call {watch.Elapsed.TotalMilliseconds:F1} ms");
+    }
+
+    /// <summary>
+    /// Describes where a mode runs: the CPU, or the first available backend and its device.
+    /// Every sample kernel has both CUDA and OpenCL source, so the first available backend is the one used.
+    /// </summary>
+    /// <param name="mode">The resolved mode.</param>
+    /// <returns>System.String.</returns>
+    private static string DescribeTarget(ExecutionMode mode) {
+        if (mode == ExecutionMode.Cpu)
+            return "CPU (C# reference)";
+
+        var backend = JanusRuntime.GetBackendStatus().FirstOrDefault(b => b.IsAvailable);
+        var device = backend?.Backend == ComputeBackend.Cuda ? JanusRuntime.Device?.Name : JanusRuntime.OpenClDevice?.Name;
+        return $"{backend?.Backend} on {device}{(mode == ExecutionMode.Verify ? ", verified against the C# reference" : string.Empty)}";
     }
 
     /// <summary>

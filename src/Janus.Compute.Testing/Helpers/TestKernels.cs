@@ -56,6 +56,11 @@ public static partial class TestKernels {
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < n) result[i] = values[i] + 1;
         }
+        """, OpenClSource = """
+        __kernel void add_one(__global const int* values, __global int* result, int n) {
+            int i = get_global_id(0);
+            if (i < n) result[i] = values[i] + 1;
+        }
         """)]
     public static partial void AddOne(int[] values, [Output] int[] result, int n);
 
@@ -76,7 +81,28 @@ public static partial class TestKernels {
     /// A kernel with no CPU reference implementation.
     /// </summary>
     /// <param name="data">The data.</param>
-    [JanusKernel(EntryPoint = "noop", Source = """extern "C" __global__ void noop(float* data) { }""")]
+    [JanusKernel(EntryPoint = "noop", Source = """extern "C" __global__ void noop(float* data) { }""",
+                 OpenClSource = """__kernel void noop(__global float* data) { }""")]
     public static partial void GpuOnly([InOut] float[] data);
 #pragma warning restore JNS007
+
+    /// <summary>
+    /// Doubles every element; has CUDA source only, so it cannot run on the OpenCL backend.
+    /// </summary>
+    /// <param name="data">The data, updated in place.</param>
+    [JanusKernel(EntryPoint = "twice", Source = """
+        extern "C" __global__ void twice(float* data) {
+            data[blockIdx.x * blockDim.x + threadIdx.x] *= 2.0f;
+        }
+        """, ThreadsPerBlock = 1)]
+    public static partial void CudaOnly([InOut] float[] data);
+
+    /// <summary>
+    /// CPU reference implementation of <see cref="CudaOnly" />.
+    /// </summary>
+    /// <param name="data">The data, updated in place.</param>
+    private static void CudaOnlyCpu(float[] data) {
+        for (var i = 0; i < data.Length; i++)
+            data[i] *= 2.0f;
+    }
 }

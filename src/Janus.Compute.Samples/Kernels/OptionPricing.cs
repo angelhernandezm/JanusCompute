@@ -31,12 +31,14 @@
 namespace Janus.Compute.Samples.Kernels;
 
 /// <summary>
-/// Option pricing kernels. Each kernel has a GPU face (CUDA C++) and a CPU face (the C# reference method).
+/// Option pricing kernels. Each kernel has GPU faces (CUDA C++ for NVIDIA, OpenCL C for Intel and other GPUs)
+/// and a CPU face (the C# reference method).
 /// </summary>
 public static partial class OptionPricing {
     /// <summary>
     /// Prices European call and put options with the Black-Scholes formula, one option per GPU thread.
-    /// The CUDA source lives in <c>Kernels/BlackScholes.cu</c> and is embedded at compile time.
+    /// The CUDA and OpenCL sources live in <c>Kernels/BlackScholes.cu</c> and <c>Kernels/BlackScholes.cl</c>
+    /// and are embedded at compile time.
     /// </summary>
     /// <param name="spot">The spot (underlying) prices.</param>
     /// <param name="strike">The strike (exercise) prices.</param>
@@ -46,7 +48,8 @@ public static partial class OptionPricing {
     /// <param name="rate">The continuously compounded risk-free rate.</param>
     /// <param name="volatility">The annualized volatility.</param>
     /// <param name="count">The number of options.</param>
-    [JanusKernel(EntryPoint = "black_scholes", SourceFile = "Kernels/BlackScholes.cu", LaunchSize = nameof(count), MinimumGpuWorkItems = 10_000)]
+    [JanusKernel(EntryPoint = "black_scholes", SourceFile = "Kernels/BlackScholes.cu", OpenClSourceFile = "Kernels/BlackScholes.cl",
+                 LaunchSize = nameof(count), MinimumGpuWorkItems = 10_000)]
     public static partial void BlackScholes(float[] spot, float[] strike, float[] maturity,
                                             [Output] float[] call, [Output] float[] put,
                                             float rate, float volatility, int count);
@@ -115,6 +118,31 @@ public static partial class OptionPricing {
             float drift = (rate - 0.5f * volatility * volatility) * maturity;
             float terminal = spot * expf(drift + volatility * sqrtf(maturity) * z);
             payoffs[i] = expf(-rate * maturity) * fmaxf(terminal - strike, 0.0f);
+        }
+        """, OpenClSource = """
+        uint pcg_hash(uint v) {
+            uint state = v * 747796405u + 2891336453u;
+            uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+            return (word >> 22u) ^ word;
+        }
+
+        float uniform01(uint v) {
+            return ((pcg_hash(v) >> 8) + 1u) * (1.0f / 16777216.0f);   // (0, 1]
+        }
+
+        __kernel void monte_carlo_call(__global float* payoffs, float spot, float strike, float rate,
+                                       float volatility, float maturity, uint seed, int paths) {
+            int i = get_global_id(0);
+            if (i >= paths) return;
+
+            uint counter = seed ^ (2u * (uint)i);
+            float u1 = uniform01(counter);
+            float u2 = uniform01(counter + 1u);
+            float z = sqrt(-2.0f * log(u1)) * cos(6.28318530718f * u2);   // Box-Muller
+
+            float drift = (rate - 0.5f * volatility * volatility) * maturity;
+            float terminal = spot * exp(drift + volatility * sqrt(maturity) * z);
+            payoffs[i] = exp(-rate * maturity) * fmax(terminal - strike, 0.0f);
         }
         """)]
     public static partial void MonteCarloCall([Output] float[] payoffs, float spot, float strike, float rate,

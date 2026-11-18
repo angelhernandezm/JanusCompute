@@ -31,32 +31,44 @@
 namespace Janus.Compute;
 
 /// <summary>
-/// Immutable description of a GPU kernel: its CUDA C++ source, entry point and compiler options.
-/// The source generator creates one per <see cref="JanusKernelAttribute" /> method; you can also create
-/// descriptors at runtime to compile kernel source that is built dynamically.
+/// Immutable description of a GPU kernel: its entry point, its source for each backend (CUDA C++ and/or
+/// OpenCL C) and the compiler options for each. The source generator creates one per
+/// <see cref="JanusKernelAttribute" /> method; you can also create descriptors at runtime to compile kernel
+/// source that is built dynamically.
 /// </summary>
+/// <remarks>
+/// A kernel runs on a backend only when it has source for that backend. Kernels with both sources can run
+/// on NVIDIA GPUs through CUDA and on Intel (and other) GPUs through OpenCL.
+/// </remarks>
 public sealed class KernelDescriptor {
     /// <summary>
     /// Initializes a new instance of the <see cref="KernelDescriptor" /> class.
     /// </summary>
     /// <param name="name">A display name used in diagnostics, for example <c>MyKernels.Scale</c>.</param>
-    /// <param name="entryPoint">The name of the <c>extern "C" __global__</c> function.</param>
-    /// <param name="source">The CUDA C++ source.</param>
-    /// <param name="compilerOptions">Additional NVRTC compiler options.</param>
-    /// <param name="threadsPerBlock">The number of threads per block.</param>
-    /// <exception cref="System.ArgumentException">A required argument is empty or <paramref name="threadsPerBlock" /> is not positive.</exception>
-    public KernelDescriptor(string name, string entryPoint, string source, IReadOnlyList<string>? compilerOptions = null, int threadsPerBlock = 256) {
+    /// <param name="entryPoint">The kernel function name: <c>extern "C" __global__</c> in CUDA, <c>__kernel</c> in OpenCL.</param>
+    /// <param name="cudaSource">The CUDA C++ source, or <c>null</c> when the kernel has no CUDA version.</param>
+    /// <param name="cudaCompilerOptions">Additional NVRTC compiler options.</param>
+    /// <param name="threadsPerBlock">The number of threads per block (CUDA) or work-items per work-group (OpenCL).</param>
+    /// <param name="openClSource">The OpenCL C source, or <c>null</c> when the kernel has no OpenCL version.</param>
+    /// <param name="openClCompilerOptions">Additional OpenCL build options.</param>
+    /// <exception cref="System.ArgumentException">A required argument is empty, no source is given, or <paramref name="threadsPerBlock" /> is out of range.</exception>
+    public KernelDescriptor(string name, string entryPoint, string? cudaSource, IReadOnlyList<string>? cudaCompilerOptions = null, int threadsPerBlock = 256,
+                            string? openClSource = null, IReadOnlyList<string>? openClCompilerOptions = null) {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
-        ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentOutOfRangeException.ThrowIfLessThan(threadsPerBlock, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(threadsPerBlock, 1024);
 
+        if (string.IsNullOrWhiteSpace(cudaSource) && string.IsNullOrWhiteSpace(openClSource))
+            throw new ArgumentException("A kernel needs CUDA source, OpenCL source, or both.", nameof(cudaSource));
+
         Name = name;
         EntryPoint = entryPoint;
-        Source = source;
-        CompilerOptions = compilerOptions ?? [];
+        CudaSource = string.IsNullOrWhiteSpace(cudaSource) ? null : cudaSource;
+        CudaCompilerOptions = cudaCompilerOptions ?? [];
         ThreadsPerBlock = threadsPerBlock;
+        OpenClSource = string.IsNullOrWhiteSpace(openClSource) ? null : openClSource;
+        OpenClCompilerOptions = openClCompilerOptions ?? [];
     }
 
     /// <summary>
@@ -66,7 +78,7 @@ public sealed class KernelDescriptor {
     public string Name { get; }
 
     /// <summary>
-    /// Gets the name of the <c>extern "C" __global__</c> function.
+    /// Gets the kernel function name.
     /// </summary>
     /// <value>The entry point.</value>
     public string EntryPoint { get; }
@@ -74,20 +86,57 @@ public sealed class KernelDescriptor {
     /// <summary>
     /// Gets the CUDA C++ source.
     /// </summary>
-    /// <value>The source.</value>
-    public string Source { get; }
+    /// <value>The CUDA source, or <c>null</c> when the kernel has no CUDA version.</value>
+    public string? CudaSource { get; }
 
     /// <summary>
     /// Gets the additional NVRTC compiler options.
     /// </summary>
-    /// <value>The compiler options.</value>
-    public IReadOnlyList<string> CompilerOptions { get; }
+    /// <value>The CUDA compiler options.</value>
+    public IReadOnlyList<string> CudaCompilerOptions { get; }
 
     /// <summary>
-    /// Gets the number of threads per block.
+    /// Gets the OpenCL C source.
+    /// </summary>
+    /// <value>The OpenCL source, or <c>null</c> when the kernel has no OpenCL version.</value>
+    public string? OpenClSource { get; }
+
+    /// <summary>
+    /// Gets the additional OpenCL build options.
+    /// </summary>
+    /// <value>The OpenCL compiler options.</value>
+    public IReadOnlyList<string> OpenClCompilerOptions { get; }
+
+    /// <summary>
+    /// Gets the number of threads per block (CUDA) or work-items per work-group (OpenCL).
     /// </summary>
     /// <value>The threads per block.</value>
     public int ThreadsPerBlock { get; }
+
+    /// <summary>
+    /// Creates a descriptor for a kernel that only has OpenCL C source.
+    /// </summary>
+    /// <param name="name">A display name used in diagnostics.</param>
+    /// <param name="entryPoint">The name of the <c>__kernel</c> function.</param>
+    /// <param name="openClSource">The OpenCL C source.</param>
+    /// <param name="openClCompilerOptions">Additional OpenCL build options.</param>
+    /// <param name="workGroupSize">The number of work-items per work-group.</param>
+    /// <returns>The <see cref="KernelDescriptor" />.</returns>
+    public static KernelDescriptor ForOpenCl(string name, string entryPoint, string openClSource, IReadOnlyList<string>? openClCompilerOptions = null, int workGroupSize = 256) {
+        ArgumentException.ThrowIfNullOrWhiteSpace(openClSource);
+        return new KernelDescriptor(name, entryPoint, null, null, workGroupSize, openClSource, openClCompilerOptions);
+    }
+
+    /// <summary>
+    /// Determines whether the kernel has source for a backend.
+    /// </summary>
+    /// <param name="backend">The backend.</param>
+    /// <returns><c>true</c> if the kernel can run on <paramref name="backend" />; otherwise, <c>false</c>.</returns>
+    public bool HasSourceFor(ComputeBackend backend) => backend switch {
+        ComputeBackend.Cuda => CudaSource is not null,
+        ComputeBackend.OpenCl => OpenClSource is not null,
+        _ => false
+    };
 
     /// <summary>
     /// Splits a space-separated option string into individual compiler options.

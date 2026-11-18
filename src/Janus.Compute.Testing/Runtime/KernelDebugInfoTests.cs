@@ -113,7 +113,7 @@ public class KernelDebugInfoTests {
         var sourceFile = Directory.GetFiles(_sourceDirectory, "*.cu").Single();
         StringAssert.Contains(ptx, $"\"{sourceFile}\"");
         StringAssert.Contains(ptx, ".loc");
-        Assert.AreEqual(Kernel.Source, File.ReadAllText(sourceFile));
+        Assert.AreEqual(Kernel.CudaSource, File.ReadAllText(sourceFile));
     }
 
     /// <summary>

@@ -76,13 +76,13 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
             static (node, _) => node is MethodDeclarationSyntax,
             static (ctx, ct) => Analyze(ctx, ct));
 
-        var cudaFiles = context.AdditionalTextsProvider
-            .Where(static file => file.Path.EndsWith(".cu", StringComparison.OrdinalIgnoreCase) || file.Path.EndsWith(".cuh", StringComparison.OrdinalIgnoreCase))
-            .Select(static (file, ct) => new CudaFile(NormalizePath(file.Path), file.GetText(ct)?.ToString() ?? string.Empty))
+        var kernelFiles = context.AdditionalTextsProvider
+            .Where(static file => IsKernelFile(file.Path))
+            .Select(static (file, ct) => new KernelFile(NormalizePath(file.Path), file.GetText(ct)?.ToString() ?? string.Empty))
             .Collect()
-            .Select(static (files, _) => new EquatableArray<CudaFile>(files));
+            .Select(static (files, _) => new EquatableArray<KernelFile>(files));
 
-        var withFiles = kernels.Combine(cudaFiles);
+        var withFiles = kernels.Combine(kernelFiles);
 
         // Generated source. Depends only on value-equatable models, so it is fully incremental.
         context.RegisterSourceOutput(withFiles, static (spc, pair) => {
@@ -90,9 +90,10 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
             if (analysis.Model is not { } model)
                 return;
 
-            var source = model.SourceFile is { } sourceFile ? ResolveSourceFile(sourceFile, files) : model.Source;
-            if (source is not null)
-                spc.AddSource($"{model.KernelName}.{model.UniqueSuffix}.g.cs", KernelEmitter.Emit(model, source));
+            var cudaSource = model.SourceFile is { } cudaFile ? ResolveSourceFile(cudaFile, files) : model.Source;
+            var openClSource = model.OpenClSourceFile is { } openClFile ? ResolveSourceFile(openClFile, files) : model.OpenClSource;
+            if ((model.SourceFile is null || cudaSource is not null) && (model.OpenClSourceFile is null || openClSource is not null))
+                spc.AddSource($"{model.KernelName}.{model.UniqueSuffix}.g.cs", KernelEmitter.Emit(model, cudaSource, openClSource));
         });
 
         // Diagnostics. Mapped back onto the real syntax trees so that #pragma warning disable works.
@@ -102,13 +103,24 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
             foreach (var diagnostic in analysis.Diagnostics)
                 spc.ReportDiagnostic(diagnostic.ToDiagnostic(compilation));
 
-            if (analysis.Model is { SourceFile: { } sourceFile } model) {
-                var location = model.Location?.ToLocation(compilation);
-                var source = ResolveSourceFile(sourceFile, files);
+            if (analysis.Model is not { } model)
+                return;
+
+            var location = model.Location?.ToLocation(compilation);
+            if (model.SourceFile is { } cudaFile) {
+                var source = ResolveSourceFile(cudaFile, files);
                 if (source is null)
-                    spc.ReportDiagnostic(Diagnostic.Create(KernelDiagnostics.SourceFileNotFound, location, sourceFile));
+                    spc.ReportDiagnostic(Diagnostic.Create(KernelDiagnostics.SourceFileNotFound, location, cudaFile));
                 else if (!DeclaresEntryPoint(source, model.EntryPoint))
                     spc.ReportDiagnostic(Diagnostic.Create(KernelDiagnostics.EntryPointNotInSource, location, model.EntryPoint));
+            }
+
+            if (model.OpenClSourceFile is { } openClFile) {
+                var source = ResolveSourceFile(openClFile, files);
+                if (source is null)
+                    spc.ReportDiagnostic(Diagnostic.Create(KernelDiagnostics.SourceFileNotFound, location, openClFile));
+                else if (!DeclaresOpenClEntryPoint(source, model.EntryPoint))
+                    spc.ReportDiagnostic(Diagnostic.Create(KernelDiagnostics.OpenClEntryPointNotInSource, location, model.EntryPoint));
             }
         });
     }
@@ -149,6 +161,8 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
         var entryPoint = GetString("EntryPoint") ?? string.Empty;
         var inlineSource = GetString("Source");
         var sourceFile = GetString("SourceFile");
+        var openClInline = GetString("OpenClSource");
+        var openClFile = GetString("OpenClSourceFile");
         var threadsPerBlock = args.TryGetValue("ThreadsPerBlock", out var tpb) && tpb.Value is int tpbValue ? tpbValue : 256;
         var mode = args.TryGetValue("Mode", out var modeArg) && modeArg.Value is int modeValue ? modeValue : 0;
         var minimumGpuWorkItems = args.TryGetValue("MinimumGpuWorkItems", out var min) && min.Value is long minValue ? minValue : 0L;
@@ -157,10 +171,19 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
         if (string.IsNullOrWhiteSpace(entryPoint))
             diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.MissingEntryPoint, location, method.Name));
 
-        if (string.IsNullOrEmpty(inlineSource) == string.IsNullOrEmpty(sourceFile))
+        var hasCuda = !string.IsNullOrEmpty(inlineSource) || !string.IsNullOrEmpty(sourceFile);
+        var hasOpenCl = !string.IsNullOrEmpty(openClInline) || !string.IsNullOrEmpty(openClFile);
+        var cudaConflict = !string.IsNullOrEmpty(inlineSource) && !string.IsNullOrEmpty(sourceFile);
+        var openClConflict = !string.IsNullOrEmpty(openClInline) && !string.IsNullOrEmpty(openClFile);
+
+        if ((!hasCuda && !hasOpenCl) || cudaConflict || openClConflict) {
             diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.InvalidSource, location, method.Name));
-        else if (!string.IsNullOrEmpty(inlineSource) && !string.IsNullOrWhiteSpace(entryPoint) && !DeclaresEntryPoint(inlineSource!, entryPoint))
-            diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.EntryPointNotInSource, location, entryPoint));
+        } else if (!string.IsNullOrWhiteSpace(entryPoint)) {
+            if (!string.IsNullOrEmpty(inlineSource) && !DeclaresEntryPoint(inlineSource!, entryPoint))
+                diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.EntryPointNotInSource, location, entryPoint));
+            if (!string.IsNullOrEmpty(openClInline) && !DeclaresOpenClEntryPoint(openClInline!, entryPoint))
+                diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.OpenClEntryPointNotInSource, location, entryPoint));
+        }
 
         if (threadsPerBlock is < 1 or > 1024)
             diagnostics.Add(DiagnosticInfo.Create(KernelDiagnostics.InvalidThreadsPerBlock, location, threadsPerBlock.ToString()));
@@ -216,9 +239,12 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
             Modifiers = syntax.Modifiers.ToString(),
             Parameters = new EquatableArray<ParameterModel>(parameters),
             EntryPoint = entryPoint,
-            Source = inlineSource,
+            Source = string.IsNullOrEmpty(inlineSource) ? null : inlineSource,
             SourceFile = string.IsNullOrEmpty(sourceFile) ? null : sourceFile,
             CompilerOptions = GetString("CompilerOptions"),
+            OpenClSource = string.IsNullOrEmpty(openClInline) ? null : openClInline,
+            OpenClSourceFile = string.IsNullOrEmpty(openClFile) ? null : openClFile,
+            OpenClCompilerOptions = GetString("OpenClCompilerOptions"),
             ThreadsPerBlock = threadsPerBlock,
             Mode = mode,
             MinimumGpuWorkItems = minimumGpuWorkItems,
@@ -318,12 +344,33 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
     }
 
     /// <summary>
+    /// Checks whether OpenCL C source appears to declare a <c>__kernel</c> function with the given name.
+    /// </summary>
+    /// <param name="source">The OpenCL source.</param>
+    /// <param name="entryPoint">The entry point.</param>
+    /// <returns><c>true</c> if the declaration was found; otherwise, <c>false</c>.</returns>
+    internal static bool DeclaresOpenClEntryPoint(string source, string entryPoint) {
+        return System.Text.RegularExpressions.Regex.IsMatch(source, $@"\b(?:__)?kernel\b[^;{{}}]*?\b{System.Text.RegularExpressions.Regex.Escape(entryPoint)}\s*\(");
+    }
+
+    /// <summary>
+    /// Determines whether an additional file holds kernel source (<c>.cu</c>, <c>.cuh</c>, <c>.cl</c>).
+    /// </summary>
+    /// <param name="path">The file path.</param>
+    /// <returns><c>true</c> if the file holds kernel source; otherwise, <c>false</c>.</returns>
+    private static bool IsKernelFile(string path) {
+        return path.EndsWith(".cu", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".cuh", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".cl", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Finds an additional file whose path ends with the requested relative path.
     /// </summary>
     /// <param name="sourceFile">The requested path.</param>
-    /// <param name="files">The CUDA additional files.</param>
+    /// <param name="files">The kernel source additional files.</param>
     /// <returns>The file contents, or <c>null</c> when not found.</returns>
-    internal static string? ResolveSourceFile(string sourceFile, EquatableArray<CudaFile> files) {
+    internal static string? ResolveSourceFile(string sourceFile, EquatableArray<KernelFile> files) {
         var wanted = NormalizePath(sourceFile).TrimStart('/');
         foreach (var file in files) {
             if (file.Path.Equals(wanted, StringComparison.OrdinalIgnoreCase) || file.Path.EndsWith("/" + wanted, StringComparison.OrdinalIgnoreCase))
@@ -366,8 +413,8 @@ public sealed class JanusKernelGenerator : IIncrementalGenerator {
 }
 
 /// <summary>
-/// A CUDA source file supplied through <c>AdditionalFiles</c>.
+/// A kernel source file (<c>.cu</c>, <c>.cuh</c> or <c>.cl</c>) supplied through <c>AdditionalFiles</c>.
 /// </summary>
 /// <param name="Path">The normalized file path.</param>
 /// <param name="Text">The file contents.</param>
-internal sealed record CudaFile(string Path, string Text);
+internal sealed record KernelFile(string Path, string Text);

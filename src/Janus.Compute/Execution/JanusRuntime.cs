@@ -28,16 +28,18 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 // ============================================================================
-using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
-
 namespace Janus.Compute;
 
 /// <summary>
-/// Runtime entry point for Janus Compute: GPU discovery, execution mode resolution, kernel caching and launch.
+/// Runtime entry point for Janus Compute: backend discovery, execution mode resolution, kernel caching and launch.
 /// Generated code calls into this class; applications use it to configure behavior and to compile kernels
 /// whose source is built at runtime.
 /// </summary>
+/// <remarks>
+/// Kernels run on the first backend in <see cref="BackendOrder" /> that is available and for which the kernel
+/// has source: by default CUDA (NVIDIA GPUs), then OpenCL (Intel GPUs first), then the C# reference
+/// implementation on the CPU.
+/// </remarks>
 public static class JanusRuntime {
     /// <summary>
     /// Environment variable that overrides the execution mode of every kernel (<c>Auto</c>, <c>Gpu</c>, <c>Cpu</c> or <c>Verify</c>).
@@ -45,7 +47,7 @@ public static class JanusRuntime {
     public const string ModeVariable = "JANUS_MODE";
 
     /// <summary>
-    /// Environment variable that sets the PTX cache directory. Use <c>none</c> to disable disk caching.
+    /// Environment variable that sets the module cache directory. Use <c>none</c> to disable disk caching.
     /// </summary>
     public const string CacheDirectoryVariable = "JANUS_CACHE_DIR";
 
@@ -60,19 +62,29 @@ public static class JanusRuntime {
     public const string KernelSourceDirectoryVariable = "JANUS_KERNEL_SOURCE_DIR";
 
     /// <summary>
-    /// Lazily opened default GPU.
+    /// Environment variable that sets <see cref="BackendOrder" />, as a comma-separated list such as <c>opencl</c> or <c>opencl,cuda</c>.
     /// </summary>
-    private static readonly Lazy<(GpuDevice? Device, string? Failure)> DefaultDevice = new(OpenDefaultDevice);
+    public const string BackendVariable = "JANUS_BACKEND";
 
     /// <summary>
-    /// Kernels loaded on the device, keyed by compilation cache key.
+    /// Environment variable that sets <see cref="OpenClDeviceSelector" /> (<c>gpu</c>, <c>cpu</c>, <c>any</c>, or part of a device name).
     /// </summary>
-    private static readonly ConcurrentDictionary<string, Lazy<CompiledKernel>> LoadedKernels = new(StringComparer.Ordinal);
+    public const string OpenClDeviceVariable = "JANUS_OPENCL_DEVICE";
 
     /// <summary>
-    /// Fast path from a descriptor instance to its loaded kernel, so repeat launches skip hashing the source.
+    /// The default backend order.
     /// </summary>
-    private static readonly ConditionalWeakTable<KernelDescriptor, CompiledKernel> KernelsByDescriptor = new();
+    private static readonly ComputeBackend[] DefaultBackendOrder = [ComputeBackend.Cuda, ComputeBackend.OpenCl];
+
+    /// <summary>
+    /// Backing field of <see cref="OpenClDeviceSelector" />.
+    /// </summary>
+    private static string _openClDeviceSelector;
+
+    /// <summary>
+    /// Backing field of <see cref="BackendOrder" />.
+    /// </summary>
+    private static IReadOnlyList<ComputeBackend> _backendOrder;
 
     /// <summary>
     /// Initializes static members of the <see cref="JanusRuntime" /> class.
@@ -93,6 +105,9 @@ public static class JanusRuntime {
         KernelSourceDirectory = string.IsNullOrEmpty(sourceDirectory)
             ? Path.Combine(Path.GetTempPath(), "JanusCompute", "sources")
             : sourceDirectory;
+
+        _backendOrder = ParseBackendOrder(Environment.GetEnvironmentVariable(BackendVariable)) ?? DefaultBackendOrder;
+        _openClDeviceSelector = Environment.GetEnvironmentVariable(OpenClDeviceVariable) is { Length: > 0 } selector ? selector : "gpu";
     }
 
     /// <summary>
@@ -103,19 +118,19 @@ public static class JanusRuntime {
     public static ExecutionMode? ModeOverride { get; set; }
 
     /// <summary>
-    /// Gets or sets the directory used to cache compiled PTX. <c>null</c> disables disk caching.
+    /// Gets or sets the directory used to cache compiled CUDA modules. <c>null</c> disables disk caching.
     /// </summary>
     /// <value>The cache directory.</value>
     public static string? CacheDirectory { get; set; }
 
     /// <summary>
-    /// Gets or sets a callback that receives diagnostic messages (compilations, cache hits, compiler warnings).
+    /// Gets or sets a callback that receives diagnostic messages (device selection, compilations, cache hits, verification).
     /// </summary>
     /// <value>The log callback.</value>
     public static Action<string>? Log { get; set; }
 
     /// <summary>
-    /// Gets or sets the debug information compiled into kernels for NVIDIA Nsight tools.
+    /// Gets or sets the debug information compiled into kernels for debuggers and profilers (Nsight, VTune, GDB).
     /// Set it before the first kernel call; kernels already compiled keep their settings.
     /// </summary>
     /// <value>The debug information level. Defaults to the <c>JANUS_KERNEL_DEBUG</c> environment variable, or <see cref="KernelDebugInfo.None" />.</value>
@@ -129,25 +144,96 @@ public static class JanusRuntime {
     public static string KernelSourceDirectory { get; set; }
 
     /// <summary>
-    /// Gets a value indicating whether a CUDA device, the CUDA driver and NVRTC are all available.
+    /// Gets or sets the order in which backends are tried. A kernel runs on the first backend that is available
+    /// and for which it has source. Backends not in the list are never used.
     /// </summary>
-    /// <value><c>true</c> if kernels can run on the GPU; otherwise, <c>false</c>.</value>
-    public static bool IsGpuAvailable => DefaultDevice.Value.Device is not null && KernelCompiler.IsAvailable;
+    /// <value>The backend order. Defaults to the <c>JANUS_BACKEND</c> environment variable, or CUDA then OpenCL.</value>
+    /// <exception cref="System.ArgumentException">The list is empty.</exception>
+    public static IReadOnlyList<ComputeBackend> BackendOrder {
+        get => _backendOrder;
+        set {
+            ArgumentNullException.ThrowIfNull(value);
+            if (value.Count == 0)
+                throw new ArgumentException("At least one backend is required.", nameof(value));
+            _backendOrder = value.Distinct().ToArray();
+        }
+    }
 
     /// <summary>
-    /// Gets the GPU used by Janus Compute.
+    /// Gets or sets which OpenCL device is used: <c>gpu</c> (default, Intel GPUs first), <c>cpu</c>, <c>any</c>,
+    /// or part of a device, vendor or platform name such as <c>Arc</c>. Changing it selects the device again.
     /// </summary>
-    /// <value>The device, or <c>null</c> when no GPU is available.</value>
-    public static GpuDevice? Device => DefaultDevice.Value.Device;
+    /// <value>The OpenCL device selector.</value>
+    public static string OpenClDeviceSelector {
+        get => _openClDeviceSelector;
+        set {
+            ArgumentException.ThrowIfNullOrWhiteSpace(value);
+            _openClDeviceSelector = value;
+            OpenClBackend.Instance.Reset();
+        }
+    }
 
     /// <summary>
-    /// Gets the reason kernels cannot run on the GPU.
+    /// Gets a value indicating whether at least one backend in <see cref="BackendOrder" /> can run kernels.
     /// </summary>
-    /// <value>The reason, or <c>null</c> when <see cref="IsGpuAvailable" /> is <c>true</c>.</value>
-    public static string? GpuUnavailableReason => DefaultDevice.Value.Failure ?? KernelCompiler.UnavailableReason;
+    /// <value><c>true</c> if kernels can run on a GPU; otherwise, <c>false</c>.</value>
+    public static bool IsGpuAvailable => BackendOrder.Any(b => GetProvider(b).IsAvailable);
 
     /// <summary>
-    /// Resolves the mode a kernel call actually runs in. Never returns <see cref="ExecutionMode.Auto" />.
+    /// Gets the NVIDIA GPU used by the CUDA backend.
+    /// </summary>
+    /// <value>The device, or <c>null</c> when no NVIDIA GPU is available.</value>
+    public static GpuDevice? Device => CudaBackend.Instance.Device;
+
+    /// <summary>
+    /// Gets the OpenCL device used by the OpenCL backend.
+    /// </summary>
+    /// <value>The device, or <c>null</c> when no OpenCL device matches <see cref="OpenClDeviceSelector" />.</value>
+    public static OpenClDevice? OpenClDevice => OpenClBackend.Instance.Device;
+
+    /// <summary>
+    /// Gets the reasons the backends in <see cref="BackendOrder" /> cannot run kernels.
+    /// </summary>
+    /// <value>The reasons, or <c>null</c> when <see cref="IsGpuAvailable" /> is <c>true</c>.</value>
+    public static string? GpuUnavailableReason => IsGpuAvailable
+        ? null
+        : string.Join(" ", BackendOrder.Select(b => $"{b}: {GetProvider(b).UnavailableReason}"));
+
+    /// <summary>
+    /// Gets the status of every backend, in <see cref="BackendOrder" /> order.
+    /// </summary>
+    /// <returns>The backend statuses.</returns>
+    public static IReadOnlyList<BackendStatus> GetBackendStatus() {
+        return BackendOrder.Select(b => {
+            var provider = GetProvider(b);
+            return new BackendStatus(b, provider.IsAvailable, provider.IsAvailable ? provider.DeviceDescription : provider.UnavailableReason);
+        }).ToList();
+    }
+
+    /// <summary>
+    /// Lists every OpenCL device on the machine, whatever <see cref="OpenClDeviceSelector" /> is.
+    /// </summary>
+    /// <returns>The devices; empty when OpenCL is not installed.</returns>
+    public static IReadOnlyList<OpenClDevice> GetOpenClDevices() => OpenClBackend.Instance.GetAllDevices();
+
+    /// <summary>
+    /// Selects the backend a kernel runs on: the first in <see cref="BackendOrder" /> that is available and for which
+    /// the kernel has source.
+    /// </summary>
+    /// <param name="descriptor">The kernel descriptor.</param>
+    /// <returns>The backend, or <c>null</c> when the kernel cannot run on any available backend.</returns>
+    public static ComputeBackend? SelectBackend(KernelDescriptor descriptor) {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        foreach (var backend in BackendOrder) {
+            if (descriptor.HasSourceFor(backend) && GetProvider(backend).IsAvailable)
+                return backend;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves the mode a call actually runs in, based on whether any backend is available. Never returns <see cref="ExecutionMode.Auto" />.
     /// </summary>
     /// <param name="requested">The mode requested by the kernel attribute.</param>
     /// <param name="workItems">The number of work items of the call.</param>
@@ -155,52 +241,59 @@ public static class JanusRuntime {
     /// <returns>The resolved <see cref="ExecutionMode" />: <see cref="ExecutionMode.Gpu" />, <see cref="ExecutionMode.Cpu" /> or <see cref="ExecutionMode.Verify" />.</returns>
     /// <exception cref="JanusGpuUnavailableException">The GPU is required but not available.</exception>
     public static ExecutionMode ResolveMode(ExecutionMode requested, long workItems = long.MaxValue, long minimumGpuWorkItems = 0) {
-        var mode = ModeOverride ?? ReadModeVariable() ?? requested;
-
-        switch (mode) {
-            case ExecutionMode.Cpu:
-                return ExecutionMode.Cpu;
-            case ExecutionMode.Auto:
-                return IsGpuAvailable && workItems >= minimumGpuWorkItems ? ExecutionMode.Gpu : ExecutionMode.Cpu;
-            default:
-                if (!IsGpuAvailable)
-                    throw new JanusGpuUnavailableException($"Execution mode {mode} requires a GPU, but none is available: {GpuUnavailableReason}");
-                return mode;
-        }
+        return Resolve(requested, workItems, minimumGpuWorkItems, IsGpuAvailable, () => GpuUnavailableReason);
     }
 
     /// <summary>
-    /// Compiles (or fetches from cache) a kernel and loads it on the GPU.
+    /// Resolves the mode a kernel call actually runs in, taking into account which backends the kernel has source for.
+    /// Never returns <see cref="ExecutionMode.Auto" />. Called by generated code.
+    /// </summary>
+    /// <param name="descriptor">The kernel descriptor.</param>
+    /// <param name="requested">The mode requested by the kernel attribute.</param>
+    /// <param name="workItems">The number of work items of the call.</param>
+    /// <param name="minimumGpuWorkItems">The minimum number of work items for which <see cref="ExecutionMode.Auto" /> uses the GPU.</param>
+    /// <returns>The resolved <see cref="ExecutionMode" />: <see cref="ExecutionMode.Gpu" />, <see cref="ExecutionMode.Cpu" /> or <see cref="ExecutionMode.Verify" />.</returns>
+    /// <exception cref="JanusGpuUnavailableException">The GPU is required but no backend can run this kernel.</exception>
+    public static ExecutionMode ResolveMode(KernelDescriptor descriptor, ExecutionMode requested, long workItems, long minimumGpuWorkItems) {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        return Resolve(requested, workItems, minimumGpuWorkItems, SelectBackend(descriptor) is not null, () => DescribeUnavailable(descriptor));
+    }
+
+    /// <summary>
+    /// Compiles (or fetches from cache) a kernel and loads it on the backend selected by <see cref="SelectBackend" />.
     /// </summary>
     /// <param name="descriptor">The kernel descriptor.</param>
     /// <returns>The loaded <see cref="CompiledKernel" />.</returns>
-    /// <exception cref="JanusGpuUnavailableException">No GPU is available.</exception>
+    /// <exception cref="JanusGpuUnavailableException">No backend can run this kernel.</exception>
     /// <exception cref="JanusCompilationException">The source failed to compile.</exception>
     public static CompiledKernel GetKernel(KernelDescriptor descriptor) {
         ArgumentNullException.ThrowIfNull(descriptor);
-
-        if (KernelsByDescriptor.TryGetValue(descriptor, out var loaded))
-            return loaded;
-
-        var device = Device ?? throw new JanusGpuUnavailableException(GpuUnavailableReason ?? "No GPU is available.");
-        var image = CompileForDevice(descriptor, device, out var format, out var key);
-        var entry = LoadedKernels.GetOrAdd(key, _ => new Lazy<CompiledKernel>(() => new CompiledKernel(descriptor, device, image, format)));
-
-        try {
-            loaded = entry.Value;
-        } catch {
-            // Do not cache a failed module load; the next call retries.
-            LoadedKernels.TryRemove(new KeyValuePair<string, Lazy<CompiledKernel>>(key, entry));
-            throw;
-        }
-
-        KernelsByDescriptor.AddOrUpdate(descriptor, loaded);
-        return loaded;
+        var backend = SelectBackend(descriptor) ?? throw new JanusGpuUnavailableException(DescribeUnavailable(descriptor));
+        return GetProvider(backend).GetKernel(descriptor);
     }
 
     /// <summary>
-    /// Compiles a kernel from source and loads it on the GPU. Convenience overload of <see cref="GetKernel" />
-    /// for source that is built at runtime.
+    /// Compiles (or fetches from cache) a kernel and loads it on a specific backend.
+    /// </summary>
+    /// <param name="descriptor">The kernel descriptor.</param>
+    /// <param name="backend">The backend.</param>
+    /// <returns>The loaded <see cref="CompiledKernel" />.</returns>
+    /// <exception cref="System.ArgumentException">The kernel has no source for <paramref name="backend" />.</exception>
+    /// <exception cref="JanusGpuUnavailableException">The backend is not available.</exception>
+    public static CompiledKernel GetKernel(KernelDescriptor descriptor, ComputeBackend backend) {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        if (!descriptor.HasSourceFor(backend))
+            throw new ArgumentException($"Kernel '{descriptor.Name}' has no {backend} source.", nameof(backend));
+
+        var provider = GetProvider(backend);
+        if (!provider.IsAvailable)
+            throw new JanusGpuUnavailableException($"{backend} is not available: {provider.UnavailableReason}");
+        return provider.GetKernel(descriptor);
+    }
+
+    /// <summary>
+    /// Compiles a CUDA kernel from source and loads it on the NVIDIA GPU. Convenience overload of
+    /// <see cref="GetKernel(KernelDescriptor, ComputeBackend)" /> for source that is built at runtime.
     /// </summary>
     /// <param name="name">A display name used in diagnostics.</param>
     /// <param name="entryPoint">The name of the <c>extern "C" __global__</c> function.</param>
@@ -208,7 +301,20 @@ public static class JanusRuntime {
     /// <param name="threadsPerBlock">The number of threads per block.</param>
     /// <returns>The loaded <see cref="CompiledKernel" />.</returns>
     public static CompiledKernel Compile(string name, string entryPoint, string source, int threadsPerBlock = 256) {
-        return GetKernel(new KernelDescriptor(name, entryPoint, source, threadsPerBlock: threadsPerBlock));
+        return GetKernel(new KernelDescriptor(name, entryPoint, source, threadsPerBlock: threadsPerBlock), ComputeBackend.Cuda);
+    }
+
+    /// <summary>
+    /// Compiles an OpenCL kernel from source and loads it on the selected OpenCL device. Convenience overload of
+    /// <see cref="GetKernel(KernelDescriptor, ComputeBackend)" /> for source that is built at runtime.
+    /// </summary>
+    /// <param name="name">A display name used in diagnostics.</param>
+    /// <param name="entryPoint">The name of the <c>__kernel</c> function.</param>
+    /// <param name="source">The OpenCL C source.</param>
+    /// <param name="workGroupSize">The number of work-items per work-group.</param>
+    /// <returns>The loaded <see cref="CompiledKernel" />.</returns>
+    public static CompiledKernel CompileOpenCl(string name, string entryPoint, string source, int workGroupSize = 256) {
+        return GetKernel(KernelDescriptor.ForOpenCl(name, entryPoint, source, workGroupSize: workGroupSize), ComputeBackend.OpenCl);
     }
 
     /// <summary>
@@ -228,42 +334,68 @@ public static class JanusRuntime {
     internal static void WriteLog(string message) => Log?.Invoke(message);
 
     /// <summary>
-    /// Compiles a kernel for the device. CUBIN for the exact GPU architecture is preferred, because it
-    /// loads on any driver with the same CUDA major version; PTX for the device architecture, then PTX for
-    /// the NVRTC default architecture, are used when NVRTC cannot target the GPU directly.
+    /// Parses a comma-separated backend list.
     /// </summary>
-    /// <param name="descriptor">The kernel descriptor.</param>
-    /// <param name="device">The device.</param>
-    /// <param name="format">The format of the returned image.</param>
-    /// <param name="key">The compilation cache key.</param>
-    /// <returns>The module image.</returns>
-    private static byte[] CompileForDevice(KernelDescriptor descriptor, GpuDevice device, out ModuleFormat format, out string key) {
-        if (KernelCompiler.SupportsCubin) {
-            try {
-                format = ModuleFormat.Cubin;
-                return KernelCompiler.Compile(descriptor, device.CubinArchitecture, format, out key);
-            } catch (Exception ex) when (IsArchitectureUnsupported(ex)) {
-                WriteLog($"[Janus] NVRTC {KernelCompiler.NvrtcVersion} cannot target {device.CubinArchitecture}; falling back to PTX.");
-            }
-        }
+    /// <param name="value">The list, for example <c>opencl,cuda</c>.</param>
+    /// <returns>The backends, or <c>null</c> when the value is empty or contains no valid backend.</returns>
+    public static IReadOnlyList<ComputeBackend>? ParseBackendOrder(string? value) {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
 
-        format = ModuleFormat.Ptx;
-        try {
-            return KernelCompiler.Compile(descriptor, device.Architecture, format, out key);
-        } catch (Exception ex) when (IsArchitectureUnsupported(ex)) {
-            WriteLog($"[Janus] NVRTC {KernelCompiler.NvrtcVersion} does not support {device.Architecture}; using its default architecture.");
-            return KernelCompiler.Compile(descriptor, null, format, out key);
+        var backends = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(name => Enum.TryParse<ComputeBackend>(name, ignoreCase: true, out var backend) ? (ComputeBackend?)backend : null)
+            .OfType<ComputeBackend>()
+            .Distinct()
+            .ToArray();
+
+        return backends.Length == 0 ? null : backends;
+    }
+
+    /// <summary>
+    /// Gets the provider of a backend.
+    /// </summary>
+    /// <param name="backend">The backend.</param>
+    /// <returns>The <see cref="IBackendProvider" />.</returns>
+    private static IBackendProvider GetProvider(ComputeBackend backend) => backend switch {
+        ComputeBackend.Cuda => CudaBackend.Instance,
+        ComputeBackend.OpenCl => OpenClBackend.Instance,
+        _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, null)
+    };
+
+    /// <summary>
+    /// Resolves the effective execution mode.
+    /// </summary>
+    /// <param name="requested">The requested mode.</param>
+    /// <param name="workItems">The number of work items.</param>
+    /// <param name="minimumGpuWorkItems">The minimum number of GPU work items.</param>
+    /// <param name="gpuAvailable">Whether a backend can run the call.</param>
+    /// <param name="reason">Produces the reason no backend can run the call.</param>
+    /// <returns>The resolved <see cref="ExecutionMode" />.</returns>
+    /// <exception cref="JanusGpuUnavailableException">The GPU is required but not available.</exception>
+    private static ExecutionMode Resolve(ExecutionMode requested, long workItems, long minimumGpuWorkItems, bool gpuAvailable, Func<string?> reason) {
+        var mode = ModeOverride ?? ReadModeVariable() ?? requested;
+
+        switch (mode) {
+            case ExecutionMode.Cpu:
+                return ExecutionMode.Cpu;
+            case ExecutionMode.Auto:
+                return gpuAvailable && workItems >= minimumGpuWorkItems ? ExecutionMode.Gpu : ExecutionMode.Cpu;
+            default:
+                if (!gpuAvailable)
+                    throw new JanusGpuUnavailableException($"Execution mode {mode} requires a GPU, but none can run this kernel. {reason()}");
+                return mode;
         }
     }
 
     /// <summary>
-    /// Determines whether an exception means NVRTC rejected the requested GPU architecture.
+    /// Explains why no backend can run a kernel.
     /// </summary>
-    /// <param name="ex">The exception.</param>
-    /// <returns><c>true</c> if the architecture is unsupported; otherwise, <c>false</c>.</returns>
-    private static bool IsArchitectureUnsupported(Exception ex) {
-        return ex is JanusCudaException { Operation: "nvrtcCompileProgram" } ||
-               ex is JanusCompilationException compile && compile.CompilerLog.Contains("gpu-architecture", StringComparison.OrdinalIgnoreCase);
+    /// <param name="descriptor">The kernel descriptor.</param>
+    /// <returns>System.String.</returns>
+    private static string DescribeUnavailable(KernelDescriptor descriptor) {
+        return string.Join(" ", BackendOrder.Select(b => descriptor.HasSourceFor(b)
+            ? $"{b}: {GetProvider(b).UnavailableReason ?? "available"}"
+            : $"{b}: kernel '{descriptor.Name}' has no {b} source."));
     }
 
     /// <summary>
@@ -274,12 +406,12 @@ public static class JanusRuntime {
         var value = Environment.GetEnvironmentVariable(ModeVariable);
         return Enum.TryParse<ExecutionMode>(value, ignoreCase: true, out var mode) ? mode : null;
     }
-
-    /// <summary>
-    /// Opens the default GPU.
-    /// </summary>
-    /// <returns>The device, or the reason it could not be opened.</returns>
-    private static (GpuDevice? Device, string? Failure) OpenDefaultDevice() {
-        return GpuDevice.TryOpenDefault(out var device, out var failure) ? (device, null) : (null, failure);
-    }
 }
+
+/// <summary>
+/// The status of one backend, as reported by <see cref="JanusRuntime.GetBackendStatus" />.
+/// </summary>
+/// <param name="Backend">The backend.</param>
+/// <param name="IsAvailable">Whether the backend can run kernels.</param>
+/// <param name="Details">The device description when available, otherwise the reason it is not.</param>
+public sealed record BackendStatus(ComputeBackend Backend, bool IsAvailable, string? Details);

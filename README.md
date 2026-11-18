@@ -1,10 +1,10 @@
 # JanusCompute
 
-Run C# methods on NVIDIA GPUs by decorating them with attributes. Kernels are written as CUDA C++ strings, compiled at runtime with NVRTC and cached, while the C# method body serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.
+Run C# methods on NVIDIA and Intel GPUs by decorating them with attributes. Kernels are written as CUDA C++ or OpenCL C strings and compiled at runtime — by NVRTC on NVIDIA GPUs, by the device driver on Intel GPUs — while a C# reference implementation serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.
 
-Like the two-faced Roman god it is named after, every Janus kernel has two faces: a **CUDA C++ kernel** that runs on the GPU, and a **C# reference implementation** that runs on the CPU when no GPU is available — or alongside the GPU, to prove the results match.
+Like the two-faced Roman god it is named after, every Janus kernel has two faces: a **GPU kernel** (CUDA C++ for NVIDIA, OpenCL C for Intel and other GPUs) and a **C# reference implementation** that runs on the CPU when no GPU is available — or alongside the GPU, to prove the results match.
 
-> **Status: preview.** The source generator, NVRTC compilation, PTX caching, CPU fallback and verification are covered by tests. The CUDA driver launch path is written against the CUDA Driver API but has **not yet been run on GPU hardware**; the GPU integration tests in `Janus.Compute.Testing` are the first thing to run on a machine with an NVIDIA GPU.
+> **Status: preview.** The source generator, compilation, caching, CPU fallback and verification are covered by tests. The CUDA backend has run on an NVIDIA RTX A500 (profiled with Nsight Compute). The OpenCL backend is tested end to end in CI on PoCL, a CPU OpenCL runtime; it has **not yet been run on an Intel GPU**.
 
 ## Quick start
 
@@ -12,10 +12,17 @@ Like the two-faced Roman god it is named after, every Janus kernel has two faces
 using Janus.Compute;
 
 public static partial class VectorKernels {
-    // GPU face: CUDA C++, compiled at runtime by NVRTC.
+    // NVIDIA GPU face: CUDA C++, compiled at runtime by NVRTC.
     [JanusKernel(EntryPoint = "saxpy", Source = """
         extern "C" __global__ void saxpy(float a, const float* x, float* y, int n) {
             int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) y[i] = a * x[i] + y[i];
+        }
+        """,
+        // Intel (and other OpenCL) GPU face: OpenCL C, compiled at runtime by the device driver.
+        OpenClSource = """
+        __kernel void saxpy(float a, __global const float* x, __global float* y, int n) {
+            int i = get_global_id(0);
             if (i < n) y[i] = a * x[i] + y[i];
         }
         """)]
@@ -27,30 +34,53 @@ public static partial class VectorKernels {
     }
 }
 
-VectorKernels.Saxpy(2f, x, y, x.Length);   // GPU if available, CPU otherwise
+VectorKernels.Saxpy(2f, x, y, x.Length);   // NVIDIA GPU, else Intel GPU, else CPU
 ```
 
-The source generator writes the body of `Saxpy`: it validates the declaration at compile time, copies arrays to the GPU, launches one thread per element, copies outputs back, and wires in the CPU fallback and verification.
+The source generator writes the body of `Saxpy`: it validates the declaration at compile time, copies arrays to the GPU, launches one thread per element, copies outputs back, and wires in the CPU fallback and verification. A kernel can have CUDA source, OpenCL source, or both; it only runs on backends it has source for.
 
 ## How it works
 
 ```
  [JanusKernel] partial method ──► Roslyn source generator (compile time)
-                                   • validates signature, source and CPU reference (JNS001–JNS013)
-                                   • embeds the CUDA source (inline or from a .cu file)
+                                   • validates signature, sources and CPU reference (JNS001–JNS014)
+                                   • embeds CUDA and/or OpenCL source (inline, .cu or .cl files)
                                    • generates argument marshalling and mode dispatch
                                           │
-                                          ▼  (runtime, first call)
- CUDA C++ string ──► NVRTC ──► CUBIN for the exact GPU (sm_XY), or PTX as a fallback
-                                   ──► in-memory + on-disk cache (SHA-256 key)
+                                          ▼  (runtime, first call: first available backend with source)
+ ┌─ CUDA (NVIDIA) ───────────────────────────────┐   ┌─ OpenCL (Intel GPUs first) ──────────────┐
+ │ CUDA C++ ──► NVRTC ──► CUBIN (or PTX)         │   │ OpenCL C ──► clBuildProgram (driver)     │
+ │ cache in memory + on disk (SHA-256 key)       │   │ cache per device                         │
+ │ Driver API: copy in, cuLaunchKernel, copy out │   │ copy in, clEnqueueNDRangeKernel, copy out│
+ └───────────────────────────────────────────────┘   └──────────────────────────────────────────┘
                                           │
-                                          ▼
-                       CUDA Driver API: load module, copy in, launch, copy out
-                                          │
-                     Verify mode: run the C# reference and compare every output
+                     no backend available ──► C# reference implementation on the CPU
+                     Verify mode ──► run the C# reference too and compare every output
 ```
 
-Native libraries are resolved at runtime with `NativeLibrary` and called through unmanaged function pointers — no `DllImport` with fixed library names, no reflection. Machines without CUDA simply report `IsGpuAvailable == false` and run on the CPU.
+Native libraries are resolved at runtime with `NativeLibrary` and called through unmanaged function pointers — no `DllImport` with fixed library names, no reflection, no native shim. Machines without a GPU simply report `IsGpuAvailable == false` and run on the CPU.
+
+## Backends
+
+| Backend | Kernel language | Compiler | Devices | Needs |
+|---|---|---|---|---|
+| `Cuda` | CUDA C++ (`Source`, `SourceFile`) | NVRTC | NVIDIA GPUs | NVIDIA driver + NVRTC |
+| `OpenCl` | OpenCL C (`OpenClSource`, `OpenClSourceFile`) | built into the device driver | Intel GPUs (Arc, Iris Xe), other OpenCL GPUs | GPU driver only |
+
+Kernels run on the first backend in `JanusRuntime.BackendOrder` (default `Cuda`, then `OpenCl`) that is available **and** for which the kernel has source; otherwise `Auto` falls back to the C# reference on the CPU.
+
+The OpenCL device is chosen by `JanusRuntime.OpenClDeviceSelector` / `JANUS_OPENCL_DEVICE`:
+
+| Value | Devices used |
+|---|---|
+| `gpu` (default) | GPUs only, Intel first. CPU OpenCL runtimes are skipped, because the C# reference is the CPU fallback |
+| `cpu` | CPU OpenCL runtimes (Intel CPU runtime, PoCL) |
+| `any` | All devices: GPUs first, Intel first within each group |
+| any other text | Devices whose name, vendor or platform contains it, e.g. `Arc` or `NVIDIA` |
+
+On a laptop with both an NVIDIA GPU and an Intel Arc GPU, the defaults give **CUDA on NVIDIA → OpenCL on Intel Arc → CPU**. Use `JANUS_BACKEND=opencl` to run on the Intel GPU even when CUDA is available.
+
+OpenCL notes: kernels cannot take `bool` arguments (use `int`), and OpenCL C 1.2 is the safe language baseline across devices.
 
 ## Execution modes
 
@@ -68,14 +98,16 @@ Precedence: `JanusRuntime.ModeOverride` › `JANUS_MODE` environment variable �
 | Property | Description |
 |---|---|
 | `EntryPoint` | Name of the `extern "C" __global__` function (required) |
-| `Source` / `SourceFile` | Inline CUDA C++, or a `.cu` file added as `<AdditionalFiles>` (exactly one) |
+| `Source` / `SourceFile` | CUDA C++ inline, or a `.cu` file added as `<AdditionalFiles>` (at most one) |
+| `OpenClSource` / `OpenClSourceFile` | OpenCL C inline, or a `.cl` file added as `<AdditionalFiles>` (at most one). At least one language is required |
 | `CpuFallback` | CPU reference method name; defaults to `{MethodName}Cpu` |
 | `LaunchSize` | Parameter that sets the thread count: an array (its length) or an integer; defaults to the first output array |
-| `ThreadsPerBlock` | Threads per block, 1–1024 (default 256) |
+| `ThreadsPerBlock` | Threads per block (CUDA) or work-group size (OpenCL), 1–1024 (default 256); reduced automatically when an OpenCL device cannot run work-groups that large |
 | `Mode` | Requested execution mode (default `Auto`) |
 | `MinimumGpuWorkItems` | Below this size `Auto` stays on the CPU, avoiding transfer overhead for small inputs |
 | `Tolerance` | Relative tolerance for `Verify` on floating-point outputs (default 1e-4) |
 | `CompilerOptions` | Extra NVRTC options, e.g. `-use_fast_math` |
+| `OpenClCompilerOptions` | Extra OpenCL build options, e.g. `-cl-fast-relaxed-math` |
 
 **Parameters** map one-to-one, in order, to kernel parameters. Arrays of primitive numeric types become device pointers: inputs by default, `[Output]` (copied back, device memory zeroed first) or `[InOut]` (copied both ways). Primitive scalars (`float`, `double`, integers, `bool`) are passed by value.
 
@@ -87,11 +119,14 @@ Kernel source is just a string, so it can be built while the application runs:
 var kernel = JanusRuntime.Compile("Scale", "scale", source);   // NVRTC + cache + module load
 kernel.Launch(n, new KernelArguments().AddInput(a).AddOutput(c).AddScalar(k).AddScalar(n));
 
+var clKernel = JanusRuntime.CompileOpenCl("Scale", "scale", openClSource); // OpenCL device driver
+clKernel.Launch(n, new KernelArguments().AddInput(a).AddOutput(c).AddScalar(k).AddScalar(n));
+
 string ptx = KernelCompiler.CompileToPtxText(descriptor, "compute_86");   // NVRTC only, no GPU needed
 byte[] cubin = KernelCompiler.CompileToCubin(descriptor, "sm_86");        // machine code for one GPU
 ```
 
-The samples include `FormulaKernel`, which turns a formula typed by a user (`sin(x) * exp(-x / 10) + 0.5 * x ^ 2`) into both a CUDA kernel and a CPU evaluator. The formula is parsed against a whitelisted grammar and the CUDA code is generated from the parse tree, so user input can never inject arbitrary device code. **Never compile untrusted strings directly.**
+The samples include `FormulaKernel`, which turns a formula typed by a user (`sin(x) * exp(-x / 10) + 0.5 * x ^ 2`) into a CUDA kernel, an OpenCL kernel and a CPU evaluator. The formula is parsed against a whitelisted grammar and the CUDA code is generated from the parse tree, so user input can never inject arbitrary device code. **Never compile untrusted strings directly.**
 
 ## Compile-time diagnostics
 
@@ -101,15 +136,16 @@ The samples include `FormulaKernel`, which turns a formula typed by a user (`sin
 | JNS002 | Error | Containing type must be `partial` |
 | JNS003 | Error | Unsupported parameter type (or `ref`/`out`/`in`/`params`) |
 | JNS004 | Error | `EntryPoint` not set |
-| JNS005 | Error | Set exactly one of `Source` and `SourceFile` |
-| JNS006 | Error | `SourceFile` not found in `AdditionalFiles` |
+| JNS005 | Error | No kernel source, or both the inline and file form of the same language |
+| JNS006 | Error | `SourceFile` or `OpenClSourceFile` not found in `AdditionalFiles` |
 | JNS007 | Warning | No CPU reference implementation found |
 | JNS008 | Error | `LaunchSize` does not name an array or integer parameter |
 | JNS009 | Error | No array parameter to infer the launch size from |
 | JNS010 | Error | `[Output]`/`[InOut]` on a scalar |
 | JNS011 | Error | `ThreadsPerBlock` outside 1–1024 |
-| JNS012 | Warning | Source does not declare `extern "C" __global__ void {EntryPoint}(` |
+| JNS012 | Warning | CUDA source does not declare `extern "C" __global__ void {EntryPoint}(` |
 | JNS013 | Error | Static kernel with an instance CPU reference |
+| JNS014 | Warning | OpenCL source does not declare `__kernel void {EntryPoint}(` |
 
 ## Configuration
 
@@ -120,18 +156,23 @@ The samples include `FormulaKernel`, which turns a formula typed by a user (`sin
 | `JanusRuntime.Log` | — | none |
 | `JanusRuntime.DebugInfo` | `JANUS_KERNEL_DEBUG` (`none`, `lineinfo`, `full`) | `none` |
 | `JanusRuntime.KernelSourceDirectory` | `JANUS_KERNEL_SOURCE_DIR` | `%TEMP%/JanusCompute/sources` |
+| `JanusRuntime.BackendOrder` | `JANUS_BACKEND` (e.g. `opencl` or `opencl,cuda`) | `cuda,opencl` |
+| `JanusRuntime.OpenClDeviceSelector` | `JANUS_OPENCL_DEVICE` (`gpu`, `cpu`, `any`, or a name) | `gpu` |
+| OpenCL library path | `JANUS_OPENCL_PATH` | `OpenCL.dll`, `libOpenCL.so.1` |
 | NVRTC library path | `JANUS_NVRTC_PATH` (used as-is, even if newer than the driver) | probes `nvrtc64_{13,12,11}0_0.dll`, `libnvrtc.so.{13,12,11}`, `CUDA_PATH`, skipping majors newer than the driver |
 | CUDA driver path | `JANUS_CUDA_DRIVER_PATH` | `nvcuda.dll`, `libcuda.so.1` |
 
-## Debugging and profiling with NVIDIA Nsight
+## Debugging and profiling
 
-Kernel source normally exists only as a string in memory, so by default Nsight sees the kernels but has no source to show. Turn on debug information before the first kernel call:
+Kernel source normally exists only as a string in memory, so by default debuggers and profilers see the kernels but have no source to show. Turn on debug information before the first kernel call:
 
 | `JANUS_KERNEL_DEBUG` / `JanusRuntime.DebugInfo` | NVRTC options | Use with |
 |---|---|---|
 | `none` (default) | — | Production |
 | `lineinfo` | `-lineinfo` | **Nsight Compute** source view and **Nsight Systems**; kernels stay optimized |
 | `full` | `-G -lineinfo` | **Nsight CUDA debugger**: breakpoints, stepping, variables; kernels run much slower |
+
+On the OpenCL backend, `lineinfo` and `full` add `-g`; on Intel devices Janus also passes `-s <file>` (and `-cl-opt-disable` for `full`) so **Intel VTune Profiler** and the **Intel Distribution for GDB** can show the kernel source. VTune's GPU analyses (GPU Offload, GPU Compute/Media Hotspots) work on Intel GPUs only; on NVIDIA GPUs use Nsight Systems and Nsight Compute.
 
 With debug information enabled, Janus writes each kernel's source to `JANUS_KERNEL_SOURCE_DIR` (default `%TEMP%/JanusCompute/sources`) and records that path in the debug information, so the tools can open it. Debug builds are cached separately from optimized ones.
 
@@ -144,7 +185,8 @@ Tips:
 ## Requirements
 
 - .NET 10
-- For GPU execution: an NVIDIA GPU and driver, plus NVRTC (CUDA Toolkit or the NVRTC redistributable).
+- For Intel GPUs: the Intel graphics driver, which includes the OpenCL runtime and compiler. Nothing else; the oneAPI Toolkit is only needed for its tools (VTune, GDB).
+- For NVIDIA GPUs: an NVIDIA driver, plus NVRTC (CUDA Toolkit or the NVRTC redistributable).
   - Janus reads the CUDA version the driver supports and loads the newest NVRTC with the same or an older **major** version (for example NVRTC 12.x on a CUDA 12.x driver, even if CUDA 13 is also installed).
   - Kernels are compiled to **CUBIN** (machine code) for the exact GPU, which runs on any driver of the same major version — so NVRTC 12.8 works with a CUDA 12.4 driver.
   - PTX is used only when NVRTC cannot target the GPU directly (a GPU newer than the NVRTC). PTX needs a driver at least as new as NVRTC; otherwise loading fails with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, reported with both versions and a fix.
@@ -164,21 +206,24 @@ dotnet test src/JanusCompute.slnx
 dotnet run --project src/Janus.Compute.Samples -- all --mode Verify --verbose
 ```
 
-Tests that need NVRTC or a GPU are reported as skipped (inconclusive) when those are not installed. On Ubuntu, `sudo apt-get install libnvrtc12` is enough to run the NVRTC compilation tests without a GPU.
+Tests that need NVRTC, OpenCL or a GPU are reported as skipped (inconclusive) when those are not installed. On Ubuntu, `sudo apt-get install libnvrtc12 pocl-opencl-icd` is enough to run the NVRTC compilation tests and the full OpenCL backend tests (on the CPU) without a GPU. The samples take `--backend opencl --opencl-device any` to do the same.
 
 ## Repository layout
 
 | Project | Purpose |
 |---|---|
-| `src/Janus.Compute` | Runtime: attributes, NVRTC and CUDA Driver bindings, PTX cache, launch, verification |
+| `src/Janus.Compute` | Runtime: attributes, backends (CUDA: NVRTC and Driver API; OpenCL), caching, launch, verification |
 | `src/Janus.Compute.Generators` | Roslyn incremental source generator (shipped inside the NuGet package) |
 | `src/Janus.Compute.Samples` | Black-Scholes, Monte Carlo, SAXPY, matrix multiply, runtime formulas (NativeAOT) |
-| `src/Janus.Compute.Testing` | MSTest suite: generator, compiler, verifier, samples and GPU integration tests |
+| `src/Janus.Compute.Testing` | MSTest suite: generator, compilers, verifier, backend selection, OpenCL end-to-end and CUDA GPU tests |
 
 ## Roadmap
 
 - 2D/3D launch configurations and shared memory
-- Persistent device buffers to avoid re-copying data between calls
+- Persistent device buffers to avoid re-copying data between calls, and zero-copy buffers on integrated GPUs (Intel Arc shares memory with the CPU)
+- One portable kernel source for simple kernels (macros that compile as both CUDA C++ and OpenCL C)
+- OpenCL program binary cache on disk, and a Level Zero backend for Intel GPUs
+- ITT (VTune) and NVTX (Nsight) markers around kernel launches and copies
 - Streams and asynchronous launches
 - Calling cuBLAS / cuFFT through the same attribute model
 - Translating a restricted subset of C# method bodies to CUDA C++

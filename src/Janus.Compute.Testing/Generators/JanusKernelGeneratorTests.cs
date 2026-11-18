@@ -138,12 +138,15 @@ public class JanusKernelGeneratorTests {
     [DataRow("[JanusKernel(EntryPoint = \"scale\", Source = S, ThreadsPerBlock = 2048)] public static partial void Scale(float[] a);", "JNS011")]
     [DataRow("[JanusKernel(EntryPoint = \"other\", Source = S)] public static partial void Scale(float[] a);", "JNS012")]
     [DataRow("[JanusKernel(EntryPoint = \"scale\", Source = S)] public static partial void Scale(float[] a); private void ScaleCpu(float[] a) { }", "JNS013")]
+    [DataRow("[JanusKernel(EntryPoint = \"scale\", OpenClSource = C, OpenClSourceFile = \"a.cl\")] public static partial void Scale(float[] a);", "JNS005")]
+    [DataRow("[JanusKernel(EntryPoint = \"other\", OpenClSource = C)] public static partial void Scale(float[] a);", "JNS014")]
     public void Generate_InvalidDeclaration_ReportsDiagnostic(string declaration, string expectedId) {
         // Arrange
         var source = $$"""
             using Janus.Compute;
             public static partial class K {
                 private const string S = "extern \"C\" __global__ void scale(float* a) { }";
+                private const string C = "__kernel void scale(__global float* a) { }";
                 {{declaration}}
             }
             """;
@@ -153,6 +156,85 @@ public class JanusKernelGeneratorTests {
 
         // Assert
         CollectionAssert.Contains(result.Ids.ToList(), expectedId, string.Join(Environment.NewLine, result.Diagnostics));
+    }
+
+    /// <summary>
+    /// A kernel with only OpenCL source must generate code that compiles, with no diagnostics.
+    /// </summary>
+    [TestMethod]
+    public void Generate_OpenClOnlyKernel_CompilesWithoutDiagnostics() {
+        // Arrange
+        var source = """
+            using Janus.Compute;
+            public static partial class K {
+                [JanusKernel(EntryPoint = "scale", OpenClCompilerOptions = "-cl-fast-relaxed-math", OpenClSource = "__kernel void scale(__global const float* a, __global float* c) { }")]
+                public static partial void Scale(float[] a, [Output] float[] c);
+                private static void ScaleCpu(float[] a, float[] c) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorHarness.Run(source);
+
+        // Assert
+        Assert.AreEqual(0, result.Diagnostics.Length, string.Join(Environment.NewLine, result.Diagnostics));
+        Assert.AreEqual(0, result.CompilationErrors.Count, string.Join(Environment.NewLine, result.CompilationErrors));
+        var generated = result.GeneratedSources[0];
+        StringAssert.Contains(generated, "__kernel void scale(");
+        StringAssert.Contains(generated, "-cl-fast-relaxed-math");
+        StringAssert.Contains(generated, "JanusRuntime.ResolveMode(__Janus_Scale_");
+    }
+
+    /// <summary>
+    /// CUDA and OpenCL sources can both come from files.
+    /// </summary>
+    [TestMethod]
+    public void Generate_CudaAndOpenClSourceFiles_EmbedsBoth() {
+        // Arrange
+        var source = """
+            using Janus.Compute;
+            public static partial class K {
+                [JanusKernel(EntryPoint = "fill", SourceFile = "Kernels/fill.cu", OpenClSourceFile = "Kernels/fill.cl")]
+                public static partial void Fill([Output] int[] data);
+                private static void FillCpu(int[] data) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorHarness.Run(source,
+            ("/repo/Kernels/fill.cu", "extern \"C\" __global__ void fill(int* data) { data[0] = 42; }"),
+            ("/repo/Kernels/fill.cl", "__kernel void fill(__global int* data) { data[0] = 43; }"));
+
+        // Assert
+        Assert.AreEqual(0, result.Diagnostics.Length, string.Join(Environment.NewLine, result.Diagnostics));
+        StringAssert.Contains(result.GeneratedSources[0], "data[0] = 42;");
+        StringAssert.Contains(result.GeneratedSources[0], "data[0] = 43;");
+    }
+
+    /// <summary>
+    /// A missing .cl file must be reported, and an entry point missing from a .cl file must warn.
+    /// </summary>
+    [TestMethod]
+    public void Generate_OpenClSourceFileProblems_ReportJns006AndJns014() {
+        // Arrange
+        var source = """
+            using Janus.Compute;
+            public static partial class K {
+                [JanusKernel(EntryPoint = "fill", OpenClSourceFile = "missing.cl")]
+                public static partial void Fill([Output] int[] data);
+                [JanusKernel(EntryPoint = "fill", OpenClSourceFile = "wrong.cl")]
+                public static partial void Other([Output] int[] data);
+                private static void FillCpu(int[] data) { }
+                private static void OtherCpu(int[] data) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorHarness.Run(source, ("/repo/wrong.cl", "__kernel void something_else(__global int* data) { }"));
+
+        // Assert
+        CollectionAssert.Contains(result.Ids.ToList(), "JNS006");
+        CollectionAssert.Contains(result.Ids.ToList(), "JNS014");
     }
 
     /// <summary>
