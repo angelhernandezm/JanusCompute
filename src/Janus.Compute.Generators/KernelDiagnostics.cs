@@ -78,7 +78,7 @@ internal static class KernelDiagnostics {
     /// </summary>
     public static readonly DiagnosticDescriptor InvalidSource = new(
         "JNS005", "Invalid kernel source",
-        "Kernel method '{0}' must set exactly one of JanusKernelAttribute.Source or JanusKernelAttribute.SourceFile",
+        "Kernel method '{0}' must have CUDA source (Source or SourceFile), OpenCL source (OpenClSource or OpenClSourceFile), or both, with at most one of each pair",
         Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
 
     /// <summary>
@@ -130,11 +130,19 @@ internal static class KernelDiagnostics {
         Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
 
     /// <summary>
+    /// JNS014: the OpenCL source does not appear to declare the entry point.
+    /// </summary>
+    public static readonly DiagnosticDescriptor OpenClEntryPointNotInSource = new(
+        "JNS014", "Entry point not found in OpenCL kernel source",
+        "The OpenCL kernel source does not appear to declare '__kernel void {0}(...)'",
+        Category, DiagnosticSeverity.Warning, isEnabledByDefault: true);
+
+    /// <summary>
     /// JNS012: the source does not appear to declare the entry point.
     /// </summary>
     public static readonly DiagnosticDescriptor EntryPointNotInSource = new(
-        "JNS012", "Entry point not found in kernel source",
-        "The kernel source does not appear to declare 'extern \"C\" __global__ void {0}(...)'; non-extern-C kernels have mangled names and cannot be found at runtime",
+        "JNS012", "Entry point not found in CUDA kernel source",
+        "The CUDA kernel source does not appear to declare 'extern \"C\" __global__ void {0}(...)'; non-extern-C kernels have mangled names and cannot be found at runtime",
         Category, DiagnosticSeverity.Warning, isEnabledByDefault: true);
 
     /// <summary>

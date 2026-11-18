@@ -105,9 +105,21 @@ internal sealed record KernelModel {
     /// <value>The source file.</value>
     public string? SourceFile { get; init; }
 
-    /// <summary>Gets the extra compiler options.</summary>
-    /// <value>The compiler options.</value>
+    /// <summary>Gets the extra NVRTC compiler options.</summary>
+    /// <value>The CUDA compiler options.</value>
     public string? CompilerOptions { get; init; }
+
+    /// <summary>Gets the inline OpenCL source, when <c>OpenClSource</c> was used.</summary>
+    /// <value>The OpenCL source.</value>
+    public string? OpenClSource { get; init; }
+
+    /// <summary>Gets the OpenCL source file path, when <c>OpenClSourceFile</c> was used.</summary>
+    /// <value>The OpenCL source file.</value>
+    public string? OpenClSourceFile { get; init; }
+
+    /// <summary>Gets the extra OpenCL build options.</summary>
+    /// <value>The OpenCL compiler options.</value>
+    public string? OpenClCompilerOptions { get; init; }
 
     /// <summary>Gets the threads per block.</summary>
     /// <value>The threads per block.</value>

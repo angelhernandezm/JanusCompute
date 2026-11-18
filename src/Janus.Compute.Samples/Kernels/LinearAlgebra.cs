@@ -46,6 +46,11 @@ public static partial class LinearAlgebra {
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < n) y[i] = a * x[i] + y[i];
         }
+        """, OpenClSource = """
+        __kernel void saxpy(float a, __global const float* x, __global float* y, int n) {
+            int i = get_global_id(0);
+            if (i < n) y[i] = a * x[i] + y[i];
+        }
         """)]
     public static partial void Saxpy(float a, float[] x, [InOut] float[] y, int n);
 
@@ -73,6 +78,18 @@ public static partial class LinearAlgebra {
     [JanusKernel(EntryPoint = "matmul", Source = """
         extern "C" __global__ void matmul(const float* a, const float* b, float* c, int m, int n, int k) {
             int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index >= m * n) return;
+
+            int row = index / n;
+            int col = index % n;
+            float sum = 0.0f;
+            for (int i = 0; i < k; i++)
+                sum += a[row * k + i] * b[i * n + col];
+            c[index] = sum;
+        }
+        """, OpenClSource = """
+        __kernel void matmul(__global const float* a, __global const float* b, __global float* c, int m, int n, int k) {
+            int index = get_global_id(0);
             if (index >= m * n) return;
 
             int row = index / n;

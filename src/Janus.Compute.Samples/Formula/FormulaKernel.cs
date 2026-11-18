@@ -34,11 +34,11 @@ using System.Globalization;
 namespace Janus.Compute.Samples.Formula;
 
 /// <summary>
-/// Turns a formula in <c>x</c> (for example <c>sin(x) * exp(-x / 10) + x ^ 2</c>) into a CUDA kernel
-/// that is compiled at runtime, plus a C# evaluator used as the CPU fallback and verification reference.
+/// Turns a formula in <c>x</c> (for example <c>sin(x) * exp(-x / 10) + x ^ 2</c>) into a CUDA kernel and an
+/// OpenCL kernel that are compiled at runtime, plus a C# evaluator used as the CPU fallback and verification reference.
 /// </summary>
 /// <remarks>
-/// The formula is parsed against a small whitelisted grammar and the CUDA source is generated from the
+/// The formula is parsed against a small whitelisted grammar and the kernel source is generated from the
 /// parse tree, never by pasting user text into the kernel. That keeps runtime compilation safe to expose
 /// to end users. Grammar:
 /// <code>
@@ -51,17 +51,17 @@ namespace Janus.Compute.Samples.Formula;
 /// </remarks>
 public sealed class FormulaKernel {
     /// <summary>
-    /// Supported functions: name, CUDA single-precision equivalent and C# implementation.
+    /// Supported functions: name, CUDA single-precision equivalent, OpenCL C equivalent and C# implementation.
     /// </summary>
-    private static readonly Dictionary<string, (string Cuda, Func<float, float> Cpu)> Functions = new(StringComparer.Ordinal) {
-        ["sin"] = ("sinf", MathF.Sin),
-        ["cos"] = ("cosf", MathF.Cos),
-        ["tan"] = ("tanf", MathF.Tan),
-        ["exp"] = ("expf", MathF.Exp),
-        ["log"] = ("logf", MathF.Log),
-        ["sqrt"] = ("sqrtf", MathF.Sqrt),
-        ["abs"] = ("fabsf", MathF.Abs),
-        ["tanh"] = ("tanhf", MathF.Tanh)
+    private static readonly Dictionary<string, (string Cuda, string OpenCl, Func<float, float> Cpu)> Functions = new(StringComparer.Ordinal) {
+        ["sin"] = ("sinf", "sin", MathF.Sin),
+        ["cos"] = ("cosf", "cos", MathF.Cos),
+        ["tan"] = ("tanf", "tan", MathF.Tan),
+        ["exp"] = ("expf", "exp", MathF.Exp),
+        ["log"] = ("logf", "log", MathF.Log),
+        ["sqrt"] = ("sqrtf", "sqrt", MathF.Sqrt),
+        ["abs"] = ("fabsf", "fabs", MathF.Abs),
+        ["tanh"] = ("tanhf", "tanh", MathF.Tanh)
     };
 
     /// <summary>
@@ -78,8 +78,9 @@ public sealed class FormulaKernel {
         ArgumentException.ThrowIfNullOrWhiteSpace(formula);
         Formula = formula;
         _root = new Parser(formula).ParseFormula();
-        CudaExpression = _root.ToCuda();
-        Source = $$"""
+        CudaExpression = _root.ToSource(openCl: false);
+        OpenClExpression = _root.ToSource(openCl: true);
+        CudaSource = $$"""
             extern "C" __global__ void formula(const float* input, float* output, int n) {
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
                 if (i >= n) return;
@@ -87,7 +88,15 @@ public sealed class FormulaKernel {
                 output[i] = {{CudaExpression}};
             }
             """;
-        Descriptor = new KernelDescriptor($"Formula[{formula}]", "formula", Source);
+        OpenClSource = $$"""
+            __kernel void formula(__global const float* input, __global float* output, int n) {
+                int i = get_global_id(0);
+                if (i >= n) return;
+                float x = input[i];
+                output[i] = {{OpenClExpression}};
+            }
+            """;
+        Descriptor = new KernelDescriptor($"Formula[{formula}]", "formula", CudaSource, openClSource: OpenClSource);
     }
 
     /// <summary>
@@ -103,13 +112,25 @@ public sealed class FormulaKernel {
     public string CudaExpression { get; }
 
     /// <summary>
-    /// Gets the complete CUDA C++ kernel source.
+    /// Gets the OpenCL C expression generated from the formula.
     /// </summary>
-    /// <value>The source.</value>
-    public string Source { get; }
+    /// <value>The OpenCL expression.</value>
+    public string OpenClExpression { get; }
 
     /// <summary>
-    /// Gets the kernel descriptor used to compile the source.
+    /// Gets the complete CUDA C++ kernel source.
+    /// </summary>
+    /// <value>The CUDA source.</value>
+    public string CudaSource { get; }
+
+    /// <summary>
+    /// Gets the complete OpenCL C kernel source.
+    /// </summary>
+    /// <value>The OpenCL source.</value>
+    public string OpenClSource { get; }
+
+    /// <summary>
+    /// Gets the kernel descriptor used to compile the sources.
     /// </summary>
     /// <value>The descriptor.</value>
     public KernelDescriptor Descriptor { get; }
@@ -124,7 +145,7 @@ public sealed class FormulaKernel {
     public (float[] Results, ExecutionMode Mode) Run(float[] input, ExecutionMode requested = ExecutionMode.Auto) {
         ArgumentNullException.ThrowIfNull(input);
         var output = new float[input.Length];
-        var mode = JanusRuntime.ResolveMode(requested, input.Length);
+        var mode = JanusRuntime.ResolveMode(Descriptor, requested, input.Length, 0);
 
         if (mode == ExecutionMode.Cpu) {
             EvaluateCpu(input, output);
@@ -171,10 +192,11 @@ public sealed class FormulaKernel {
         public abstract float Evaluate(float x);
 
         /// <summary>
-        /// Converts the node to a CUDA C++ expression.
+        /// Converts the node to a CUDA C++ or OpenCL C expression.
         /// </summary>
+        /// <param name="openCl"><c>true</c> for OpenCL C; <c>false</c> for CUDA C++.</param>
         /// <returns>System.String.</returns>
-        public abstract string ToCuda();
+        public abstract string ToSource(bool openCl);
     }
 
     /// <summary>
@@ -186,7 +208,7 @@ public sealed class FormulaKernel {
         public override float Evaluate(float x) => value;
 
         /// <inheritdoc />
-        public override string ToCuda() => value.ToString("R", CultureInfo.InvariantCulture) switch {
+        public override string ToSource(bool openCl) => value.ToString("R", CultureInfo.InvariantCulture) switch {
             var s when s.Contains('E') || s.Contains('.') => s + "f",
             var s => s + ".0f"
         };
@@ -200,7 +222,7 @@ public sealed class FormulaKernel {
         public override float Evaluate(float x) => x;
 
         /// <inheritdoc />
-        public override string ToCuda() => "x";
+        public override string ToSource(bool openCl) => "x";
     }
 
     /// <summary>
@@ -212,7 +234,7 @@ public sealed class FormulaKernel {
         public override float Evaluate(float x) => -operand.Evaluate(x);
 
         /// <inheritdoc />
-        public override string ToCuda() => $"(-{operand.ToCuda()})";
+        public override string ToSource(bool openCl) => $"(-{operand.ToSource(openCl)})";
     }
 
     /// <summary>
@@ -235,7 +257,9 @@ public sealed class FormulaKernel {
         }
 
         /// <inheritdoc />
-        public override string ToCuda() => op == '^' ? $"powf({left.ToCuda()}, {right.ToCuda()})" : $"({left.ToCuda()} {op} {right.ToCuda()})";
+        public override string ToSource(bool openCl) => op == '^'
+            ? $"{(openCl ? "pow" : "powf")}({left.ToSource(openCl)}, {right.ToSource(openCl)})"
+            : $"({left.ToSource(openCl)} {op} {right.ToSource(openCl)})";
     }
 
     /// <summary>
@@ -248,7 +272,7 @@ public sealed class FormulaKernel {
         public override float Evaluate(float x) => Functions[name].Cpu(argument.Evaluate(x));
 
         /// <inheritdoc />
-        public override string ToCuda() => $"{Functions[name].Cuda}({argument.ToCuda()})";
+        public override string ToSource(bool openCl) => $"{(openCl ? Functions[name].OpenCl : Functions[name].Cuda)}({argument.ToSource(openCl)})";
     }
 
     /// <summary>

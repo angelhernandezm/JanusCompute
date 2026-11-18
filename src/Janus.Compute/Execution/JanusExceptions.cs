@@ -128,6 +128,43 @@ public sealed class JanusCudaException : JanusException {
 }
 
 /// <summary>
+/// Thrown when an OpenCL API call returns an error code.
+/// </summary>
+public sealed class JanusOpenClException : JanusException {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="JanusOpenClException" /> class.
+    /// </summary>
+    /// <param name="operation">The API function that failed.</param>
+    /// <param name="errorCode">The numeric error code returned by the API.</param>
+    /// <param name="errorName">The symbolic name of the error, when known.</param>
+    /// <param name="hint">An optional hint that helps fix the problem.</param>
+    public JanusOpenClException(string operation, int errorCode, string errorName, string? hint = null)
+        : base($"{operation} failed with {errorName} ({errorCode}).{(hint is null ? string.Empty : " " + hint)}") {
+        Operation = operation;
+        ErrorCode = errorCode;
+        ErrorName = errorName;
+    }
+
+    /// <summary>
+    /// Gets the API function that failed.
+    /// </summary>
+    /// <value>The operation.</value>
+    public string Operation { get; }
+
+    /// <summary>
+    /// Gets the numeric error code returned by the API.
+    /// </summary>
+    /// <value>The error code.</value>
+    public int ErrorCode { get; }
+
+    /// <summary>
+    /// Gets the symbolic name of the error.
+    /// </summary>
+    /// <value>The name of the error.</value>
+    public string ErrorName { get; }
+}
+
+/// <summary>
 /// Thrown in <see cref="ExecutionMode.Verify" /> when GPU and CPU outputs differ by more than the tolerance.
 /// </summary>
 public sealed class JanusVerificationException : JanusException {

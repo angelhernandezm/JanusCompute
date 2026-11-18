@@ -22,9 +22,9 @@
     <InternalsVisibleTo Include="Janus.Compute.Testing" />
   </ItemGroup>
 
-  <!-- CUDA sources referenced through JanusKernelAttribute.SourceFile are embedded at compile time. -->
+  <!-- Kernel sources referenced through SourceFile (CUDA) and OpenClSourceFile (OpenCL) are embedded at compile time. -->
   <ItemGroup>
-    <AdditionalFiles Include="Kernels\*.cu" />
+    <AdditionalFiles Include="Kernels\*.cu;Kernels\*.cl" />
   </ItemGroup>
 
 </Project>

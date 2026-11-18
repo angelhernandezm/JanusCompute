@@ -32,9 +32,9 @@ namespace Janus.Compute;
 
 /// <summary>
 /// Marks a <c>partial void</c> method as a GPU kernel. The Janus source generator writes the method
-/// implementation: it compiles the CUDA C++ source at runtime with NVRTC, copies the arguments to the
-/// GPU, launches the kernel, copies the outputs back, and falls back to (or verifies against) a C#
-/// reference implementation on the CPU.
+/// implementation: it compiles the kernel source at runtime (CUDA C++ with NVRTC, OpenCL C with the device
+/// driver), copies the arguments to the GPU, launches the kernel, copies the outputs back, and falls back to
+/// (or verifies against) a C# reference implementation on the CPU.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -42,6 +42,11 @@ namespace Janus.Compute;
 /// numeric types become device pointers (<c>const T*</c> for inputs, <c>T*</c> for outputs); primitive
 /// scalars are passed by value. Use <see cref="OutputAttribute" /> and <see cref="InOutAttribute" />
 /// to mark arrays that must be copied back to the host.
+/// </para>
+/// <para>
+/// A kernel can carry CUDA source (<see cref="Source" /> or <see cref="SourceFile" />), OpenCL source
+/// (<see cref="OpenClSource" /> or <see cref="OpenClSourceFile" />), or both. It runs on the first backend in
+/// <see cref="JanusRuntime.BackendOrder" /> that is available and for which it has source.
 /// </para>
 /// <para>
 /// The CPU reference implementation is the method named by <see cref="CpuFallback" />, or by
@@ -68,24 +73,38 @@ namespace Janus.Compute;
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 public sealed class JanusKernelAttribute : Attribute {
     /// <summary>
-    /// Gets or sets the name of the <c>extern "C" __global__</c> function to launch.
+    /// Gets or sets the name of the kernel function to launch: <c>extern "C" __global__</c> in CUDA, <c>__kernel</c> in OpenCL.
     /// </summary>
     /// <value>The kernel entry point.</value>
     public string EntryPoint { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the inline CUDA C++ source of the kernel.
+    /// Gets or sets the inline CUDA C++ source of the kernel, used on NVIDIA GPUs.
     /// </summary>
     /// <value>The CUDA C++ source code.</value>
-    /// <remarks>Exactly one of <see cref="Source" /> or <see cref="SourceFile" /> must be set.</remarks>
+    /// <remarks>Set at most one of <see cref="Source" /> or <see cref="SourceFile" />.</remarks>
     public string? Source { get; set; }
 
     /// <summary>
     /// Gets or sets the path of a <c>.cu</c> file, added to the project as an <c>AdditionalFiles</c> item,
-    /// that contains the kernel source. The file is embedded at compile time.
+    /// that contains the CUDA kernel source. The file is embedded at compile time.
     /// </summary>
     /// <value>The relative path (or file name) of the CUDA C++ source file.</value>
     public string? SourceFile { get; set; }
+
+    /// <summary>
+    /// Gets or sets the inline OpenCL C source of the kernel, used on Intel GPUs and other OpenCL devices.
+    /// </summary>
+    /// <value>The OpenCL C source code.</value>
+    /// <remarks>Set at most one of <see cref="OpenClSource" /> or <see cref="OpenClSourceFile" />.</remarks>
+    public string? OpenClSource { get; set; }
+
+    /// <summary>
+    /// Gets or sets the path of a <c>.cl</c> file, added to the project as an <c>AdditionalFiles</c> item,
+    /// that contains the OpenCL kernel source. The file is embedded at compile time.
+    /// </summary>
+    /// <value>The relative path (or file name) of the OpenCL C source file.</value>
+    public string? OpenClSourceFile { get; set; }
 
     /// <summary>
     /// Gets or sets the name of the C# method used as the CPU fallback and verification reference.
@@ -101,7 +120,7 @@ public sealed class JanusKernelAttribute : Attribute {
     public string? LaunchSize { get; set; }
 
     /// <summary>
-    /// Gets or sets the number of threads per block.
+    /// Gets or sets the number of threads per block (CUDA) or work-items per work-group (OpenCL).
     /// </summary>
     /// <value>The threads per block. Defaults to 256.</value>
     public int ThreadsPerBlock { get; set; } = 256;
@@ -128,8 +147,14 @@ public sealed class JanusKernelAttribute : Attribute {
     public double Tolerance { get; set; } = 1e-4;
 
     /// <summary>
-    /// Gets or sets extra NVRTC compiler options, separated by spaces (for example <c>-use_fast_math</c>).
+    /// Gets or sets extra NVRTC compiler options for the CUDA source, separated by spaces (for example <c>-use_fast_math</c>).
     /// </summary>
-    /// <value>The additional compiler options.</value>
+    /// <value>The additional CUDA compiler options.</value>
     public string? CompilerOptions { get; set; }
+
+    /// <summary>
+    /// Gets or sets extra OpenCL build options for the OpenCL source, separated by spaces (for example <c>-cl-fast-relaxed-math</c>).
+    /// </summary>
+    /// <value>The additional OpenCL build options.</value>
+    public string? OpenClCompilerOptions { get; set; }
 }

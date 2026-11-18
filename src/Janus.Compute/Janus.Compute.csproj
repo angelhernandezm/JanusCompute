@@ -16,8 +16,8 @@
     <PackageId>Janus.Compute</PackageId>
     <Version>0.1.0-preview.1</Version>
     <Title>Janus Compute — attribute-driven GPU computing for .NET</Title>
-    <Description>Run C# methods on NVIDIA GPUs by decorating them with attributes. Kernels are written as CUDA C++ strings, compiled at runtime with NVRTC and cached, while a C# reference implementation serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.</Description>
-    <PackageTags>gpu;gpgpu;nvidia;nvrtc;ptx;source-generator;metaprogramming;hpc;parallel;dotnet</PackageTags>
+    <Description>Run C# methods on NVIDIA and Intel GPUs by decorating them with attributes. Kernels are written as CUDA C++ or OpenCL C strings and compiled at runtime (NVRTC on NVIDIA, the device driver on Intel), while a C# reference implementation serves as an automatic CPU fallback and correctness check. Source-generated, NativeAOT-friendly, cross-platform.</Description>
+    <PackageTags>gpu;gpgpu;nvidia;intel;opencl;nvrtc;ptx;source-generator;metaprogramming;hpc;parallel;dotnet</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>

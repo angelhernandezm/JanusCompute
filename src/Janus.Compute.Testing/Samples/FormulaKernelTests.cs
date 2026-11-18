@@ -71,7 +71,7 @@ public class FormulaKernelTests {
 
         // Assert
         Assert.AreEqual("(powf(sinf(x), 2.0f) + 3.0f)", kernel.CudaExpression);
-        StringAssert.Contains(kernel.Source, "extern \"C\" __global__ void formula(");
+        StringAssert.Contains(kernel.CudaSource, "extern \"C\" __global__ void formula(");
     }
 
     /// <summary>

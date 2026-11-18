@@ -3,7 +3,7 @@
 // File: CompiledKernel.cs
 // Author: Angel Hernandez (me@angelhernandezm.com)
 // Description:
-//     A kernel compiled to PTX and loaded into the device as a CUDA module
+//     A kernel compiled and loaded on a device, ready to launch on any backend
 //
 // License: MIT
 // ============================================================================
@@ -28,33 +28,27 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 // ============================================================================
-using Janus.Compute.Interop;
-
 namespace Janus.Compute;
 
 /// <summary>
-/// A kernel that has been compiled to PTX and loaded on the device as a CUDA module.
-/// Instances are cached by <see cref="JanusRuntime" /> and live for the lifetime of the process.
+/// A kernel that has been compiled and loaded on a device, ready to launch. Instances are cached by
+/// <see cref="JanusRuntime" /> and live for the lifetime of the process.
 /// </summary>
-public sealed class CompiledKernel {
+/// <remarks>
+/// Backend-specific details are available on the derived types <see cref="CudaCompiledKernel" /> and
+/// <see cref="OpenClCompiledKernel" />.
+/// </remarks>
+public abstract class CompiledKernel {
     /// <summary>
     /// Initializes a new instance of the <see cref="CompiledKernel" /> class.
     /// </summary>
     /// <param name="descriptor">The kernel descriptor.</param>
-    /// <param name="device">The device the module was loaded on.</param>
-    /// <param name="image">The CUBIN or null-terminated PTX image.</param>
-    /// <param name="format">The format of <paramref name="image" />.</param>
-    internal CompiledKernel(KernelDescriptor descriptor, GpuDevice device, byte[] image, ModuleFormat format) {
+    /// <param name="backend">The backend the kernel runs on.</param>
+    /// <param name="deviceName">The name of the device the kernel was loaded on.</param>
+    private protected CompiledKernel(KernelDescriptor descriptor, ComputeBackend backend, string deviceName) {
         Descriptor = descriptor;
-        Device = device;
-        Image = image;
-        Format = format;
-
-        device.MakeCurrent();
-        Module = device.Driver.ModuleLoadData(image,
-            $"NVRTC {KernelCompiler.NvrtcVersion} produced PTX that the installed NVIDIA driver (CUDA {device.DriverVersion}) cannot load. " +
-            $"Update the NVIDIA driver, or set {Interop.NativeLibraryLocator.NvrtcPathVariable} to an NVRTC no newer than CUDA {device.DriverVersion}.");
-        Function = device.Driver.ModuleGetFunction(Module, descriptor.EntryPoint);
+        Backend = backend;
+        DeviceName = deviceName;
     }
 
     /// <summary>
@@ -64,40 +58,16 @@ public sealed class CompiledKernel {
     public KernelDescriptor Descriptor { get; }
 
     /// <summary>
-    /// Gets the format the kernel was loaded in.
+    /// Gets the backend the kernel runs on.
     /// </summary>
-    /// <value>The module format.</value>
-    public ModuleFormat Format { get; }
+    /// <value>The backend.</value>
+    public ComputeBackend Backend { get; }
 
     /// <summary>
-    /// Gets the PTX assembly text of the kernel.
+    /// Gets the name of the device the kernel was loaded on.
     /// </summary>
-    /// <value>The PTX text, or <c>null</c> when the kernel was loaded as CUBIN.</value>
-    public string? PtxText => Format == ModuleFormat.Ptx ? Utf8.Decode(Image) : null;
-
-    /// <summary>
-    /// Gets the device the module was loaded on.
-    /// </summary>
-    /// <value>The device.</value>
-    internal GpuDevice Device { get; }
-
-    /// <summary>
-    /// Gets the CUBIN or null-terminated PTX image.
-    /// </summary>
-    /// <value>The module image.</value>
-    internal byte[] Image { get; }
-
-    /// <summary>
-    /// Gets the CUDA module handle.
-    /// </summary>
-    /// <value>The module.</value>
-    internal IntPtr Module { get; }
-
-    /// <summary>
-    /// Gets the CUDA function handle.
-    /// </summary>
-    /// <value>The function.</value>
-    internal IntPtr Function { get; }
+    /// <value>The device name.</value>
+    public string DeviceName { get; }
 
     /// <summary>
     /// Launches the kernel with one thread per work item, waits for completion and copies outputs back.
@@ -107,6 +77,20 @@ public sealed class CompiledKernel {
     public void Launch(long workItems, KernelArguments arguments) {
         ArgumentNullException.ThrowIfNull(arguments);
         ArgumentOutOfRangeException.ThrowIfNegative(workItems);
-        arguments.Launch(this, workItems);
+        if (workItems > 0)
+            LaunchCore(workItems, arguments.Items);
     }
+
+    /// <summary>
+    /// Copies arrays to the device, launches the kernel, waits, copies outputs back and frees device memory.
+    /// </summary>
+    /// <param name="workItems">The number of threads to launch (greater than zero).</param>
+    /// <param name="arguments">The kernel arguments, in parameter order.</param>
+    private protected abstract void LaunchCore(long workItems, IReadOnlyList<KernelArgument> arguments);
+
+    /// <summary>
+    /// Returns a <see cref="string" /> that represents this instance.
+    /// </summary>
+    /// <returns>A <see cref="string" /> that represents this instance.</returns>
+    public override string ToString() => $"{Descriptor.Name} on {Backend} ({DeviceName})";
 }

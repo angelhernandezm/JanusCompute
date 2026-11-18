@@ -3,7 +3,7 @@
 // File: KernelArguments.cs
 // Author: Angel Hernandez (me@angelhernandezm.com)
 // Description:
-//     Collects kernel arguments and moves array data between host and device around a launch
+//     Collects the arguments of a kernel launch in parameter order
 //
 // License: MIT
 // ============================================================================
@@ -29,7 +29,6 @@
 // SOFTWARE.
 // ============================================================================
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace Janus.Compute;
 
@@ -39,7 +38,7 @@ namespace Janus.Compute;
 /// </summary>
 /// <remarks>
 /// The generated code builds one instance per call. It can also be used directly with
-/// <see cref="CompiledKernel.Launch" /> for kernels compiled at runtime.
+/// <see cref="CompiledKernel.Launch" /> for kernels compiled at runtime. The same arguments work with every backend.
 /// </remarks>
 public sealed class KernelArguments {
     /// <summary>
@@ -50,14 +49,14 @@ public sealed class KernelArguments {
     /// <summary>
     /// The arguments added so far.
     /// </summary>
-    private readonly List<Argument> _arguments;
+    private readonly List<KernelArgument> _arguments;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="KernelArguments" /> class.
     /// </summary>
     /// <param name="capacity">The expected number of arguments.</param>
     public KernelArguments(int capacity = 4) {
-        _arguments = new List<Argument>(capacity);
+        _arguments = new List<KernelArgument>(capacity);
     }
 
     /// <summary>
@@ -65,6 +64,12 @@ public sealed class KernelArguments {
     /// </summary>
     /// <value>The count.</value>
     public int Count => _arguments.Count;
+
+    /// <summary>
+    /// Gets the arguments, in parameter order.
+    /// </summary>
+    /// <value>The arguments.</value>
+    internal IReadOnlyList<KernelArgument> Items => _arguments;
 
     /// <summary>
     /// Adds an input array. It is copied to the device and passed as <c>const T*</c>.
@@ -97,13 +102,15 @@ public sealed class KernelArguments {
     /// <param name="value">The value.</param>
     /// <returns>This instance, for chaining.</returns>
     /// <exception cref="System.ArgumentException">The scalar is larger than 8 bytes.</exception>
+    /// <remarks>OpenCL kernels cannot take <c>bool</c> arguments; use <c>int</c> for flags in kernels that have OpenCL source.</remarks>
     public KernelArguments AddScalar<T>(T value) where T : unmanaged {
-        if (Unsafe.SizeOf<T>() > MaxScalarSize)
+        var size = Unsafe.SizeOf<T>();
+        if (size > MaxScalarSize)
             throw new ArgumentException($"Scalar arguments larger than {MaxScalarSize} bytes are not supported.", nameof(value));
 
         ulong bits = 0;
         Unsafe.WriteUnaligned(ref Unsafe.As<ulong, byte>(ref bits), value);
-        _arguments.Add(new Argument(null, ArgumentDirection.Scalar, bits));
+        _arguments.Add(new KernelArgument(null, ArgumentDirection.Scalar, bits, size));
         return this;
     }
 
@@ -116,104 +123,45 @@ public sealed class KernelArguments {
     /// <returns>This instance, for chaining.</returns>
     private KernelArguments AddArray<T>(T[] data, ArgumentDirection direction) where T : unmanaged {
         ArgumentNullException.ThrowIfNull(data);
-        _arguments.Add(new Argument(data, direction, 0));
+        _arguments.Add(new KernelArgument(data, direction, 0, 0));
         return this;
     }
+}
+
+/// <summary>
+/// The direction in which an argument moves between host and device.
+/// </summary>
+internal enum ArgumentDirection {
+    /// <summary>Copied host to device.</summary>
+    Input,
+
+    /// <summary>Copied device to host.</summary>
+    Output,
+
+    /// <summary>Copied both ways.</summary>
+    InOut,
+
+    /// <summary>Passed by value.</summary>
+    Scalar
+}
+
+/// <summary>
+/// A single kernel argument.
+/// </summary>
+/// <param name="Array">The array, for array arguments.</param>
+/// <param name="Direction">The transfer direction.</param>
+/// <param name="ScalarBits">The raw bits of a scalar argument, little-endian in the low bytes.</param>
+/// <param name="ScalarSize">The size of a scalar argument, in bytes.</param>
+internal readonly record struct KernelArgument(Array? Array, ArgumentDirection Direction, ulong ScalarBits, int ScalarSize) {
+    /// <summary>
+    /// Gets a value indicating whether the argument is copied to the device before the launch.
+    /// </summary>
+    /// <value><c>true</c> for inputs and input/outputs; otherwise, <c>false</c>.</value>
+    public bool CopiesIn => Direction is ArgumentDirection.Input or ArgumentDirection.InOut;
 
     /// <summary>
-    /// Copies arrays to the device, launches the kernel, waits, copies outputs back and frees device memory.
+    /// Gets a value indicating whether the argument is copied back to the host after the launch.
     /// </summary>
-    /// <param name="kernel">The compiled kernel.</param>
-    /// <param name="workItems">The number of threads to launch.</param>
-    internal unsafe void Launch(CompiledKernel kernel, long workItems) {
-        if (workItems == 0)
-            return;
-
-        var device = kernel.Device;
-        var driver = device.Driver;
-        var threadsPerBlock = (uint)kernel.Descriptor.ThreadsPerBlock;
-        var blocks = (workItems + threadsPerBlock - 1) / threadsPerBlock;
-        if (blocks > int.MaxValue)
-            throw new ArgumentOutOfRangeException(nameof(workItems), $"{workItems} work items exceed the maximum grid size.");
-
-        var count = _arguments.Count;
-        var devicePointers = new ulong[count];
-        var values = (ulong*)NativeMemory.AllocZeroed((nuint)Math.Max(count, 1), sizeof(ulong));
-        var parameters = (void**)NativeMemory.AllocZeroed((nuint)Math.Max(count, 1), (nuint)sizeof(void*));
-
-        device.MakeCurrent();
-
-        try {
-            for (var i = 0; i < count; i++) {
-                var argument = _arguments[i];
-
-                if (argument.Direction == ArgumentDirection.Scalar) {
-                    values[i] = argument.ScalarBits;
-                } else {
-                    var array = argument.Array!;
-                    var bytes = (nuint)Buffer.ByteLength(array);
-
-                    if (bytes > 0) {
-                        devicePointers[i] = driver.MemAlloc(bytes);
-
-                        if (argument.Direction == ArgumentDirection.Output) {
-                            driver.MemsetD8(devicePointers[i], 0, bytes);
-                        } else {
-                            fixed (byte* host = &MemoryMarshal.GetArrayDataReference(array))
-                                driver.MemcpyHtoD(devicePointers[i], host, bytes);
-                        }
-                    }
-
-                    values[i] = devicePointers[i];
-                }
-
-                parameters[i] = values + i;
-            }
-
-            driver.LaunchKernel(kernel.Function, (uint)blocks, threadsPerBlock, parameters);
-            driver.CtxSynchronize();
-
-            for (var i = 0; i < count; i++) {
-                var argument = _arguments[i];
-                if (argument.Direction is ArgumentDirection.Output or ArgumentDirection.InOut && devicePointers[i] != 0) {
-                    var array = argument.Array!;
-                    fixed (byte* host = &MemoryMarshal.GetArrayDataReference(array))
-                        driver.MemcpyDtoH(host, devicePointers[i], (nuint)Buffer.ByteLength(array));
-                }
-            }
-        } finally {
-            foreach (var pointer in devicePointers) {
-                if (pointer != 0)
-                    driver.MemFree(pointer);
-            }
-
-            NativeMemory.Free(values);
-            NativeMemory.Free(parameters);
-        }
-    }
-
-    /// <summary>
-    /// The direction in which an argument moves between host and device.
-    /// </summary>
-    private enum ArgumentDirection {
-        /// <summary>Copied host to device.</summary>
-        Input,
-
-        /// <summary>Copied device to host.</summary>
-        Output,
-
-        /// <summary>Copied both ways.</summary>
-        InOut,
-
-        /// <summary>Passed by value.</summary>
-        Scalar
-    }
-
-    /// <summary>
-    /// A single kernel argument.
-    /// </summary>
-    /// <param name="Array">The array, for array arguments.</param>
-    /// <param name="Direction">The transfer direction.</param>
-    /// <param name="ScalarBits">The raw bits of a scalar argument.</param>
-    private readonly record struct Argument(Array? Array, ArgumentDirection Direction, ulong ScalarBits);
+    /// <value><c>true</c> for outputs and input/outputs; otherwise, <c>false</c>.</value>
+    public bool CopiesOut => Direction is ArgumentDirection.Output or ArgumentDirection.InOut;
 }

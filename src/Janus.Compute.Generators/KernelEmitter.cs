@@ -82,9 +82,10 @@ internal static class KernelEmitter {
     /// Emits the source for one kernel method.
     /// </summary>
     /// <param name="model">The kernel model.</param>
-    /// <param name="source">The resolved CUDA C++ source.</param>
+    /// <param name="cudaSource">The resolved CUDA C++ source, or <c>null</c>.</param>
+    /// <param name="openClSource">The resolved OpenCL C source, or <c>null</c>.</param>
     /// <returns>The generated C# source.</returns>
-    internal static string Emit(KernelModel model, string source) {
+    internal static string Emit(KernelModel model, string? cudaSource, string? openClSource) {
         var sb = new StringBuilder();
         sb.Append(Header).Append('\n');
         sb.Append("#nullable enable\n\n");
@@ -111,9 +112,11 @@ internal static class KernelEmitter {
         Line(sb, indent, $"private static readonly {Runtime}KernelDescriptor {field} = new {Runtime}KernelDescriptor(");
         Line(sb, indent + 1, $"{Literal(model.KernelName)},");
         Line(sb, indent + 1, $"{Literal(model.EntryPoint)},");
-        Line(sb, indent + 1, $"{Literal(source)},");
-        Line(sb, indent + 1, $"{Runtime}KernelDescriptor.ParseOptions({(model.CompilerOptions is null ? "null" : Literal(model.CompilerOptions))}),");
-        Line(sb, indent + 1, $"{model.ThreadsPerBlock.ToString(CultureInfo.InvariantCulture)});");
+        Line(sb, indent + 1, $"{LiteralOrNull(cudaSource)},");
+        Line(sb, indent + 1, $"{Runtime}KernelDescriptor.ParseOptions({LiteralOrNull(model.CompilerOptions)}),");
+        Line(sb, indent + 1, $"{model.ThreadsPerBlock.ToString(CultureInfo.InvariantCulture)},");
+        Line(sb, indent + 1, $"{LiteralOrNull(openClSource)},");
+        Line(sb, indent + 1, $"{Runtime}KernelDescriptor.ParseOptions({LiteralOrNull(model.OpenClCompilerOptions)}));");
         sb.Append('\n');
 
         // Method.
@@ -126,7 +129,7 @@ internal static class KernelEmitter {
             Line(sb, body, $"global::System.ArgumentNullException.ThrowIfNull({p.Name});");
 
         Line(sb, body, $"var __janusWorkItems = {model.LaunchSizeExpression};");
-        Line(sb, body, $"var __janusMode = {Runtime}JanusRuntime.ResolveMode(({Runtime}ExecutionMode){model.Mode.ToString(CultureInfo.InvariantCulture)}, __janusWorkItems, {model.MinimumGpuWorkItems.ToString(CultureInfo.InvariantCulture)}L);");
+        Line(sb, body, $"var __janusMode = {Runtime}JanusRuntime.ResolveMode({field}, ({Runtime}ExecutionMode){model.Mode.ToString(CultureInfo.InvariantCulture)}, __janusWorkItems, {model.MinimumGpuWorkItems.ToString(CultureInfo.InvariantCulture)}L);");
         sb.Append('\n');
 
         var callArgs = string.Join(", ", parameters.Select(p => p.Name));
@@ -206,4 +209,11 @@ internal static class KernelEmitter {
     /// <param name="value">The value.</param>
     /// <returns>The literal.</returns>
     internal static string Literal(string value) => "@\"" + value.Replace("\"", "\"\"") + "\"";
+
+    /// <summary>
+    /// Formats a string as a C# verbatim string literal, or <c>null</c>.
+    /// </summary>
+    /// <param name="value">The value, or <c>null</c>.</param>
+    /// <returns>The literal.</returns>
+    private static string LiteralOrNull(string? value) => value is null ? "null" : Literal(value);
 }

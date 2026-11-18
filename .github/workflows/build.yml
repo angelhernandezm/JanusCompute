@@ -19,10 +19,11 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      # NVRTC lets the tests compile every kernel to PTX. There is no GPU on hosted runners,
-      # so launch tests are reported as skipped (inconclusive) and the CPU paths are tested instead.
-      - name: Install NVRTC
-        run: sudo apt-get update && sudo apt-get install -y libnvrtc12 libnvrtc-builtins12.0
+      # NVRTC lets the tests compile every CUDA kernel to PTX and CUBIN. PoCL is an OpenCL runtime that runs on
+      # the CPU, so the OpenCL backend is tested end to end: build, launch and verification against C#.
+      # There is no GPU on hosted runners, so the CUDA launch tests are reported as skipped (inconclusive).
+      - name: Install NVRTC and PoCL
+        run: sudo apt-get update && sudo apt-get install -y libnvrtc12 libnvrtc-builtins12.0 ocl-icd-libopencl1 pocl-opencl-icd
 
       - name: Build
         run: dotnet build src/JanusCompute.slnx -c Release

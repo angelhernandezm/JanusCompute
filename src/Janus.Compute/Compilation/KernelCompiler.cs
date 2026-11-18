@@ -166,7 +166,7 @@ public static class KernelCompiler {
             return cached;
         }
 
-        if (!nvrtc.Compile(kernel.Source, programName, options, format == ModuleFormat.Cubin, out var image, out var log))
+        if (!nvrtc.Compile(CudaSourceOf(kernel), programName, options, format == ModuleFormat.Cubin, out var image, out var log))
             throw new JanusCompilationException(kernel.Name, log);
 
         if (log.Length > 0)
@@ -176,6 +176,16 @@ public static class KernelCompiler {
         TryWriteDiskCache(key, format, image);
         JanusRuntime.WriteLog($"[Janus] Compiled {kernel.Name} to {format} with NVRTC {nvrtc.Version} ({string.Join(' ', options)}).");
         return image;
+    }
+
+    /// <summary>
+    /// Gets the CUDA source of a kernel.
+    /// </summary>
+    /// <param name="kernel">The kernel.</param>
+    /// <returns>The CUDA C++ source.</returns>
+    /// <exception cref="System.InvalidOperationException">The kernel has no CUDA source.</exception>
+    private static string CudaSourceOf(KernelDescriptor kernel) {
+        return kernel.CudaSource ?? throw new InvalidOperationException($"Kernel '{kernel.Name}' has no CUDA source.");
     }
 
     /// <summary>
@@ -200,29 +210,39 @@ public static class KernelCompiler {
                 break;
         }
 
-        options.AddRange(kernel.CompilerOptions);
+        options.AddRange(kernel.CudaCompilerOptions);
         return options;
     }
 
     /// <summary>
-    /// Writes a kernel's source to <see cref="JanusRuntime.KernelSourceDirectory" /> so that Nsight tools can open it.
-    /// The file name includes a hash of the source, so different versions of a kernel do not overwrite each other.
+    /// Writes a kernel's CUDA source to <see cref="JanusRuntime.KernelSourceDirectory" /> so that Nsight tools can open it.
     /// </summary>
     /// <param name="kernel">The kernel.</param>
     /// <returns>The full path of the source file.</returns>
-    internal static string WriteSourceFile(KernelDescriptor kernel) {
-        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(kernel.Source)))[..8];
+    internal static string WriteSourceFile(KernelDescriptor kernel) => WriteSourceFile(kernel.Name, CudaSourceOf(kernel), ".cu");
+
+    /// <summary>
+    /// Writes kernel source to <see cref="JanusRuntime.KernelSourceDirectory" /> so that debuggers and profilers
+    /// (Nsight, VTune, GDB) can open it. The file name includes a hash of the source, so different versions of
+    /// a kernel do not overwrite each other.
+    /// </summary>
+    /// <param name="kernelName">The kernel display name.</param>
+    /// <param name="source">The kernel source.</param>
+    /// <param name="extension">The file extension, for example <c>.cu</c> or <c>.cl</c>.</param>
+    /// <returns>The full path of the source file.</returns>
+    internal static string WriteSourceFile(string kernelName, string source, string extension) {
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(source)))[..8];
         var invalid = Path.GetInvalidFileNameChars();
-        var safeName = new string(kernel.Name.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) || c is '[' or ']' or '*' ? '_' : c).ToArray());
-        var path = Path.GetFullPath(Path.Combine(JanusRuntime.KernelSourceDirectory, $"{safeName}_{hash}.cu"));
+        var safeName = new string(kernelName.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) || c is '[' or ']' or '*' ? '_' : c).ToArray());
+        var path = Path.GetFullPath(Path.Combine(JanusRuntime.KernelSourceDirectory, $"{safeName}_{hash}{extension}"));
 
         try {
             if (!File.Exists(path)) {
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path, kernel.Source);
+                File.WriteAllText(path, source);
             }
 
-            JanusRuntime.WriteLog($"[Janus] Kernel source for {kernel.Name} written to {path}");
+            JanusRuntime.WriteLog($"[Janus] Kernel source for {kernelName} written to {path}");
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             JanusRuntime.WriteLog($"[Janus] Could not write kernel source for debugging: {ex.Message}");
         }
@@ -239,7 +259,7 @@ public static class KernelCompiler {
     /// <param name="format">The output format.</param>
     /// <returns>A lowercase hexadecimal SHA-256 hash.</returns>
     internal static string ComputeCacheKey(KernelDescriptor kernel, IReadOnlyList<string> options, Version nvrtcVersion, ModuleFormat format = ModuleFormat.Ptx) {
-        var material = string.Join('\0', kernel.Source, kernel.EntryPoint, string.Join(' ', options), nvrtcVersion.ToString(), format.ToString());
+        var material = string.Join('\0', CudaSourceOf(kernel), kernel.EntryPoint, string.Join(' ', options), nvrtcVersion.ToString(), format.ToString());
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
     }
 
