@@ -8,7 +8,7 @@ Run C# methods on NVIDIA and Intel GPUs by decorating them with attributes. Kern
 
 Like the two-faced Roman god it is named after, every Janus kernel has two faces: a **GPU kernel** (CUDA C++ for NVIDIA, OpenCL C for Intel and other GPUs) and a **C# reference implementation** that runs on the CPU when no GPU is available — or alongside the GPU, to prove the results match.
 
-> **Status: preview.** The source generator, compilation, caching, CPU fallback and verification are covered by tests. The CUDA backend has run on an NVIDIA RTX A500 (profiled with Nsight Compute). The OpenCL backend is tested end to end in CI on PoCL, a CPU OpenCL runtime; it has **not yet been run on an Intel GPU**.
+> **Status: preview.** Both backends have run on real hardware: CUDA on an NVIDIA RTX A500 Laptop GPU and OpenCL on an Intel Arc Pro Graphics integrated GPU, where every sample matches the C# reference in Verify mode (see [Results](#results)). The source generator, compilation, caching, CPU fallback and verification are also covered by tests, and the OpenCL backend is tested end to end in CI on PoCL, a CPU OpenCL runtime.
 
 ## Quick start
 
@@ -218,6 +218,58 @@ dotnet run --project src/Janus.Compute.Samples -- all --backend cuda --mode Veri
 dotnet run --project src/Janus.Compute.Samples -- all --backend opencl --mode Verify --verbose
 ```
 
+## Results
+
+Measured on one laptop with both GPUs: an **NVIDIA RTX A500 Laptop GPU** (16 SMs, 4 GB, driver CUDA 13.2, NVRTC 13.4) and an **Intel Arc Pro Graphics** integrated GPU (OpenCL 3.0, shared memory), with an Intel Core Ultra CPU.
+
+### Correctness
+
+Every sample in `Verify` mode on both GPUs: all outputs match the C# reference.
+
+| Kernel | NVIDIA max relative error | Intel max relative error |
+|---|---|---|
+| SAXPY (1M) | 0 (exact) | 0 (exact) |
+| Black-Scholes (1M options) | 8.6e-6 | 6.1e-6 |
+| Monte Carlo (1M paths) | 1.45e-5 | 1.45e-5 |
+| Matrix multiply (512 × 512) | 0 (exact) | 3.6e-7 |
+| Runtime formula (1M) | 2.1e-7 | 2.5e-7 |
+
+The Monte Carlo price is identical on both vendors (10.4287), because each thread derives its random numbers from its own index: CUDA, OpenCL and C# simulate exactly the same paths.
+
+### Performance
+
+Release build, no debug information, second call of each kernel (already compiled). Times are end to end, including copying data to the GPU and back. The CPU baseline is the C# reference on all cores (`Parallel.For`).
+
+| Kernel | Data moved | NVIDIA (CUDA) | Intel Arc (OpenCL) | CPU (C#) | Speed-up vs CPU (NVIDIA / Intel) |
+|---|---|---|---|---|---|
+| SAXPY (1M) | 12 MB | 7.0 ms | 5.5 ms | **1.2 ms** | 0.17× / 0.22× |
+| Black-Scholes (1M options) | 20 MB | 9.9 ms | **7.2 ms** | 16.2 ms | 1.6× / 2.3× |
+| Monte Carlo (1M paths) | 4 MB | 3.3 ms | **1.0 ms** | 5.4 ms | 1.6× / 5.4× |
+| Matrix multiply (512 × 512) | 3 MB | 3.7 ms | **1.9 ms** | 24.7 ms | 6.7× / 13× |
+| Runtime formula (1M) | 8 MB | 5.2 ms | **2.8 ms** | 16.7 ms | 3.2× / 6.0× |
+
+Takeaways:
+- **Arithmetic intensity decides the winner.** SAXPY is almost all data movement, so the CPU wins; matrix multiply is compute-heavy, so both GPUs win by 7 to 13×. This is why `MinimumGpuWorkItems` exists.
+- **The integrated Intel Arc beat the discrete NVIDIA GPU in every kernel**, because its copies stay in system memory while the NVIDIA GPU's data crosses PCIe.
+- **Part of the NVIDIA cost is Janus itself**: device memory is allocated, filled from pageable arrays and freed on every call. Persistent buffers and pinned memory are on the roadmap.
+- **First calls**: 5 to 27 ms on NVIDIA (CUBIN from the disk cache) against 390 to 850 ms on Intel (OpenCL kernels are compiled in every new process).
+
+These are single runs on one machine, so treat them as indicative. To reproduce:
+
+```bash
+dotnet run -c Release --project src/Janus.Compute.Samples -- all --backend cuda --mode Gpu
+```
+
+```bash
+dotnet run -c Release --project src/Janus.Compute.Samples -- all --backend opencl --mode Gpu
+```
+
+```bash
+dotnet run -c Release --project src/Janus.Compute.Samples -- all --mode Cpu
+```
+
+Unset `JANUS_KERNEL_DEBUG` first: debug builds disable compiler optimizations.
+
 ## Requirements
 
 - .NET 10
@@ -256,7 +308,8 @@ Tests that need NVRTC, OpenCL or a GPU are reported as skipped (inconclusive) wh
 ## Roadmap
 
 - 2D/3D launch configurations and shared memory
-- Persistent device buffers to avoid re-copying data between calls, and zero-copy buffers on integrated GPUs (Intel Arc shares memory with the CPU)
+- Persistent device buffers and pinned host memory to cut the per-call allocation and copy overhead, and zero-copy buffers on integrated GPUs (Intel Arc shares memory with the CPU)
+- A benchmark mode that repeats each kernel and reports copy time and kernel time separately
 - One portable kernel source for simple kernels (macros that compile as both CUDA C++ and OpenCL C)
 - OpenCL program binary cache on disk, and a Level Zero backend for Intel GPUs
 - ITT (VTune) and NVTX (Nsight) markers around kernel launches and copies
